@@ -1,0 +1,14 @@
+[Unit]
+Description=OAF-Rust signature maintenance server (oafsrv, user)
+Documentation=https://github.com/TaylorGotIT/oaf-rust
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/oafsrv %h/oaf-srv-data 127.0.0.1:8700
+EnvironmentFile=-%h/.config/oaf-srv.env
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

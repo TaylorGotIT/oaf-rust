@@ -1,0 +1,20 @@
+[Unit]
+Description=OAF-Rust signature maintenance server (oafsrv)
+Documentation=https://github.com/TaylorGotIT/oaf-rust
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=oaf-srv
+StateDirectoryMode=0750
+EnvironmentFile=-/etc/oaf-srv.env
+ExecStart=/usr/local/bin/oafsrv /var/lib/oaf-srv 0.0.0.0:8700
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

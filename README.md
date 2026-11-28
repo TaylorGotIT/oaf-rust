@@ -91,6 +91,32 @@ oafctl -c /etc/oaf/config.toml feature sync --server http://<server>:8700
 
 浏览器打开 `http://<server>:8700/` 即为 **Web 审核台**（候选列表 + AI 建议 + 分析/审核/发布按钮，单页内嵌、零依赖）。
 
+### Ubuntu / Debian 部署（systemd）
+
+```bash
+# 1. 构建（含 TLS + AI 能力）
+cargo build -p oafsrv --release --features tls
+
+# 2. 安装（二进制 + systemd 单元 + env 模板）
+sudo sh packaging/install-oafsrv.sh target/release/oafsrv
+
+# 3. 可选配置：AI 密钥 / 签名密钥
+sudoedit /etc/oaf-srv.env     # OAFSRV_AI_KEY / OAFSRV_SIGN_KEY
+sudo systemctl restart oafsrv
+```
+
+`oafsrv` 以 `DynamicUser` 运行，数据在 `/var/lib/oaf-srv`，监听 `:8700`。
+
+免 sudo（用户级 systemd，适合开发/内网）：
+
+```bash
+sh packaging/install-oafsrv-user.sh target/release/oafsrv
+systemctl --user status oafsrv
+# 注销后仍运行： sudo loginctl enable-linger $USER
+```
+
+也可前台直接跑：`./target/release/oafsrv ./data 0.0.0.0:8700`。
+
 签名：服务端第三参数传 64 位 hex 密钥后，manifest 带 HMAC-SHA256 签名；终端 `config set global.sign_key <同密钥>` 后 `feature sync` 会验签。
 
 ## AI 初判（ai suggest）

@@ -38,8 +38,12 @@ fn main() -> Result<()> {
         .get(2)
         .cloned()
         .unwrap_or_else(|| "127.0.0.1:8700".to_string());
-    let sign_key = match args.get(3) {
-        Some(s) => match oaf_core::hash::parse_hex_32(s) {
+    let sign_key_arg = args
+        .get(3)
+        .cloned()
+        .or_else(|| std::env::var("OAFSRV_SIGN_KEY").ok());
+    let sign_key = match sign_key_arg {
+        Some(s) => match oaf_core::hash::parse_hex_32(&s) {
             Some(k) => Some(k),
             None => bail!("invalid sign key: must be exactly 64 hex chars"),
         },
