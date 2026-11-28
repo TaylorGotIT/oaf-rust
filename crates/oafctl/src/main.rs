@@ -1153,6 +1153,9 @@ fn analyze_pcap(
 /// surface small; use `oafctl feature import <file>` after downloading a
 /// database out-of-band when HTTPS is required.
 fn http_request(method: &str, url: &str, body: &[u8]) -> anyhow::Result<Vec<u8>> {
+    if url.starts_with("https://") {
+        return https_request(method, url, body);
+    }
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpStream;
     use std::time::Duration;
@@ -1207,4 +1210,66 @@ fn download(url: &str) -> anyhow::Result<Vec<u8>> {
 
 fn http_post(url: &str, body: &[u8]) -> anyhow::Result<Vec<u8>> {
     http_request("POST", url, body)
+}
+
+/// HTTPS (TLS) request via `rustls` + `webpki-roots` (public-CA verification).
+#[cfg(feature = "tls")]
+fn https_request(method: &str, url: &str, body: &[u8]) -> anyhow::Result<Vec<u8>> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let rest = url.strip_prefix("https://").unwrap();
+    let (host_port, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let (host, port) = match host_port.rsplit_once(':') {
+        Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(443)),
+        None => (host_port.to_string(), 443),
+    };
+    let path = format!("/{path}");
+
+    let server_name = rustls::pki_types::ServerName::try_from(host.clone())
+        .map_err(|_| anyhow::anyhow!("invalid TLS server name: {host}"))?;
+    let roots = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    let config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let conn = rustls::ClientConnection::new(Arc::new(config), server_name)?;
+    let sock = TcpStream::connect((host.as_str(), port))?;
+    sock.set_read_timeout(Some(Duration::from_secs(30)))?;
+    let _ = sock.set_write_timeout(Some(Duration::from_secs(30)));
+    let mut tls = rustls::StreamOwned::new(conn, sock);
+
+    write!(
+        tls,
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Length: {}\r\nConnection: close\r\nUser-Agent: oafctl/0.1\r\n\r\n",
+        body.len()
+    )?;
+    tls.write_all(body)?;
+    tls.flush()?;
+
+    let mut reader = BufReader::new(tls);
+    let mut status = String::new();
+    reader.read_line(&mut status)?;
+    if !status.contains("200") && !status.contains("201") {
+        anyhow::bail!("HTTP request failed: {}", status.trim());
+    }
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+    }
+    let mut out = Vec::new();
+    reader.read_to_end(&mut out)?;
+    Ok(out)
+}
+
+#[cfg(not(feature = "tls"))]
+fn https_request(_method: &str, url: &str, _body: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let _ = url;
+    anyhow::bail!("HTTPS is unavailable in this build (enable the `tls` cargo feature)")
 }
