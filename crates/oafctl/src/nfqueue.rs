@@ -307,6 +307,8 @@ pub fn run(cfg: &Config, db: &FeatureDb, queue: u16) -> Result<()> {
     let mut unknown = crate::push::UnknownCollector::new();
     let mut last_push = now_secs();
     let mut streams = oaf_core::stream::StreamCache::new();
+    let mut ipmap = oaf_core::ipmap::IpDomainCache::new();
+    let mut dns = oaf_core::dns::DnsCorrelator::new();
     let report_interval = cfg.global.report_interval_secs.max(10);
     let mut dropped = 0u64;
     loop {
@@ -319,9 +321,25 @@ pub fn run(cfg: &Config, db: &FeatureDb, queue: u16) -> Result<()> {
                 dropped += 1;
             }
             let now = now_secs();
+            // DNS responses teach (client, resolved IP) -> domain.
+            if pkt.src_port == 53 {
+                if let Some(msg) = oaf_core::dns::parse_dns(&pkt.payload) {
+                    dns.learn(&pkt.dst_ip, &msg, 0, now);
+                }
+            }
             // Always feed the stream cache: it both reassembles split
             // ClientHellos and remembers the host for later packets.
-            let host = streams.feed(&pkt, now).or_else(|| pkt.host.clone());
+            let sni = streams.feed(&pkt, now).or_else(|| pkt.host.clone());
+            if let Some(s) = &sni {
+                ipmap.observe(&pkt.dst_ip, s, now);
+            }
+            // SNI first, then the IP->domain cache, then the per-client DNS map.
+            let host = sni
+                .or_else(|| ipmap.lookup(&pkt.dst_ip, now).map(str::to_string))
+                .or_else(|| {
+                    dns.lookup(&pkt.src_ip, &pkt.dst_ip, now)
+                        .map(str::to_string)
+                });
             let ctx = MatchContext {
                 protocol: pkt.protocol,
                 dest_port: Some(pkt.dst_port),

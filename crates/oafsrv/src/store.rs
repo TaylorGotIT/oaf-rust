@@ -418,14 +418,16 @@ impl Store {
         if !map.contains_key(&req.id) {
             bail!("no such candidate id: {}", req.id);
         }
-        let name = req.name.trim();
-        if name.is_empty() || name.split_whitespace().count() != 1 {
-            bail!("app name must be a single non-empty token (no spaces)");
+        // App names must be a single token in `app <id> <class> <name> <feature>`;
+        // AI suggestions often contain spaces, so normalise them instead of failing.
+        let name = req.name.trim().replace(char::is_whitespace, "_");
+        if name.is_empty() {
+            bail!("app name must not be empty");
         }
         parse_feature_text(&req.feature).context("invalid feature spec")?;
         // appid 0 means "assign automatically from the app name".
         let appid = if req.appid == 0 {
-            Self::auto_appid(name)
+            Self::auto_appid(&name)
         } else {
             req.appid
         };

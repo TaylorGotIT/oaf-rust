@@ -334,7 +334,7 @@ function renderReview() {
   const tb = $('#tbl tbody'); tb.innerHTML = '';
   $('#empty').style.display = rows.length ? 'none' : 'block';
   for (const c of rows) {
-    const name = c.ai_app || '';
+    const name = (c.ai_app || '').replace(/\s+/g, '_');
     const feature = c.ai_feature || c.suggested_feature || '';
     const tr = document.createElement('tr');
     tr.innerHTML =
