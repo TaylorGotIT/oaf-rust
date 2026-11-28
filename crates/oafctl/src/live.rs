@@ -13,8 +13,9 @@ use anyhow::{bail, Context, Result};
 use oaf_core::capture::{CaptureBackend, Frame};
 use oaf_core::config::Config;
 use oaf_core::feature::db::FeatureDb;
+use oaf_core::frag::{Fed, FragmentCache};
 use oaf_core::matcher::MatchContext;
-use oaf_core::packet::parse_ethernet;
+use oaf_core::packet::{ethernet_ip, parse_raw_ip};
 use oaf_core::record::{FlowRecord, RecordStore};
 use oaf_core::rule::{app_verdict, Verdict};
 
@@ -151,6 +152,7 @@ pub fn run_capture(cfg: Config, db: FeatureDb) -> Result<()> {
     let mut unknown = crate::push::UnknownCollector::new();
     let mut last_push = now_secs();
     let mut streams = oaf_core::stream::StreamCache::new();
+    let mut frags = FragmentCache::new();
     let report_interval = cfg.global.report_interval_secs.max(10);
     loop {
         if crate::rules::shutdown_requested() {
@@ -158,9 +160,22 @@ pub fn run_capture(cfg: Config, db: FeatureDb) -> Result<()> {
         }
         match backend.next_frame() {
             Ok(Some(frame)) => {
-                if let Ok(Some(pkt)) = parse_ethernet(&frame.data) {
+                let now = now_secs();
+                // Reassemble IP fragments first (large ClientHellos are split
+                // below the TCP layer), then parse the complete packet.
+                let reassembled = match ethernet_ip(&frame.data) {
+                    Some(ip) => match frags.feed(ip, now) {
+                        Fed::Whole => Some(ip.to_vec()),
+                        Fed::Ready(v) => Some(v),
+                        Fed::Pending => None,
+                    },
+                    None => None,
+                };
+                let parsed = reassembled
+                    .as_deref()
+                    .and_then(|b| parse_raw_ip(b).ok().flatten());
+                if let Some(pkt) = parsed {
                     let src_mac = mac_of(&frame.data);
-                    let now = now_secs();
                     // Always feed the stream cache: it both reassembles split
                     // ClientHellos and remembers the host for later packets.
                     let host = streams.feed(&pkt, now).or_else(|| pkt.host.clone());
@@ -216,6 +231,7 @@ pub fn run_capture(cfg: Config, db: FeatureDb) -> Result<()> {
             flush(&store, &mut flows, now);
             last_flush = now;
             streams.expire(now);
+            frags.expire(now);
         }
         if now >= last_push + report_interval {
             if let Some(report) = unknown.take(&db) {

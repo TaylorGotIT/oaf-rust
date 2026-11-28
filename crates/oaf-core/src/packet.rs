@@ -63,6 +63,28 @@ pub fn parse_linux_cooked(frame: &[u8]) -> Result<Option<ParsedPacket>> {
     }
 }
 
+/// Return the IPv4/IPv6 packet carried by an Ethernet frame (after the L2
+/// header, including an optional 802.1Q/802.1ad VLAN tag). Used by the live
+/// engine before IP-fragment reassembly.
+pub fn ethernet_ip(frame: &[u8]) -> Option<&[u8]> {
+    if frame.len() < 14 {
+        return None;
+    }
+    let mut off = 14;
+    let mut ethertype = be16(frame, 12)?;
+    while ethertype == 0x8100 || ethertype == 0x88a8 {
+        if frame.len() < off + 4 {
+            return None;
+        }
+        ethertype = be16(frame, off + 2)?;
+        off += 4;
+    }
+    match ethertype {
+        0x0800 | 0x86dd if frame.len() > off => Some(&frame[off..]),
+        _ => None,
+    }
+}
+
 fn parse_ipv4(packet: &[u8]) -> Result<Option<ParsedPacket>> {
     if packet.len() < 20 || packet[0] >> 4 != 4 {
         return Ok(None);
