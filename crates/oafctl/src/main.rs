@@ -5,6 +5,7 @@
 //! management, feature-database, rule, and analysis operations are driven
 //! from the command line; there is no web UI and no OpenWrt/UCI dependency.
 
+mod ai;
 mod output;
 
 use std::fs;
@@ -89,6 +90,8 @@ enum Commands {
     Analyze(AnalyzeCmd),
     /// Export unidentified flow features (signature feedback loop).
     Report(ReportCmd),
+    /// AI-assisted signature suggestions (LLM).
+    Ai(AiCmd),
     /// Run the engine (offline pcap replay; live NFQUEUE engine requires Linux).
     Run(RunCmd),
 }
@@ -342,6 +345,34 @@ struct ReportCmd {
     server: Option<String>,
 }
 
+#[derive(clap::Args)]
+struct AiCmd {
+    #[command(subcommand)]
+    cmd: AiSub,
+}
+
+#[derive(Subcommand)]
+enum AiSub {
+    /// Suggest signatures for unidentified flows using an OpenAI-compatible LLM.
+    Suggest {
+        /// Report JSON produced by `oafctl report --out`.
+        #[arg(long, value_name = "FILE")]
+        report: PathBuf,
+        /// Chat-completions endpoint.
+        #[arg(long, default_value = "https://api.deepseek.com/v1/chat/completions")]
+        endpoint: String,
+        /// API key (default: env OAF_AI_KEY).
+        #[arg(long, value_name = "KEY")]
+        api_key: Option<String>,
+        /// Model name.
+        #[arg(long, default_value = "deepseek-chat")]
+        model: String,
+        /// Write suggestions JSON to a file instead of stdout.
+        #[arg(short, long, value_name = "FILE")]
+        out: Option<PathBuf>,
+    },
+}
+
 fn main() {
     let cli = Cli::parse();
     INSECURE_TLS.store(cli.insecure, std::sync::atomic::Ordering::Relaxed);
@@ -365,6 +396,7 @@ fn run(cli: &Cli) -> anyhow::Result<()> {
         Commands::Selfcheck => cmd_selfcheck(cli),
         Commands::Analyze(a) => cmd_analyze(cli, a),
         Commands::Report(r) => cmd_report(cli, r),
+        Commands::Ai(a) => cmd_ai(cli, &a.cmd),
         Commands::Run(r) => cmd_run(cli, r),
     }
 }
@@ -1046,6 +1078,64 @@ fn cmd_report(cli: &Cli, r: &ReportCmd) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn cmd_ai(cli: &Cli, cmd: &AiSub) -> anyhow::Result<()> {
+    match cmd {
+        AiSub::Suggest {
+            report,
+            endpoint,
+            api_key,
+            model,
+            out,
+        } => {
+            let bytes = fs::read(report)?;
+            let report: oaf_core::report::Report = serde_json::from_slice(&bytes)?;
+            let key = api_key
+                .clone()
+                .or_else(|| std::env::var("OAF_AI_KEY").ok())
+                .ok_or_else(|| anyhow::anyhow!("missing --api-key (or set OAF_AI_KEY)"))?;
+            let client = ai::AiClient::new(endpoint, &key, model);
+            let mut rows = Vec::new();
+            for flow in &report.flows {
+                match client.analyze(flow) {
+                    Ok(sug) => {
+                        let valid = parse_feature_text(&sug.feature).is_ok();
+                        rows.push(json!({
+                            "proto": flow.proto,
+                            "dport": flow.dport,
+                            "host": flow.host,
+                            "suggested_app": sug.app,
+                            "suggested_class": sug.class,
+                            "suggested_feature": sug.feature,
+                            "confidence": sug.confidence,
+                            "feature_valid": valid,
+                            "reason": sug.reason,
+                        }));
+                    }
+                    Err(e) => rows.push(json!({
+                        "proto": flow.proto,
+                        "dport": flow.dport,
+                        "host": flow.host,
+                        "error": e.to_string(),
+                    })),
+                }
+            }
+            let value = Value::Array(rows);
+            match out {
+                Some(path) => {
+                    fs::write(path, serde_json::to_string_pretty(&value)?)?;
+                    println!(
+                        "wrote {} AI suggestions to {}",
+                        report.flows.len(),
+                        path.display()
+                    );
+                }
+                None => print(cli, &value),
+            }
+            Ok(())
+        }
+    }
+}
+
 fn cmd_run(cli: &Cli, r: &RunCmd) -> anyhow::Result<()> {
     match &r.pcap {
         Some(pcap) => {
@@ -1167,8 +1257,18 @@ fn analyze_pcap(
 /// surface small; use `oafctl feature import <file>` after downloading a
 /// database out-of-band when HTTPS is required.
 fn http_request(method: &str, url: &str, body: &[u8]) -> anyhow::Result<Vec<u8>> {
+    http_request_h(method, url, body, &[])
+}
+
+/// HTTP request with optional extra headers; dispatches HTTPS to the TLS path.
+fn http_request_h(
+    method: &str,
+    url: &str,
+    body: &[u8],
+    headers: &[(&str, &str)],
+) -> anyhow::Result<Vec<u8>> {
     if url.starts_with("https://") {
-        return https_request(method, url, body);
+        return https_request_h(method, url, body, headers);
     }
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpStream;
@@ -1178,10 +1278,7 @@ fn http_request(method: &str, url: &str, body: &[u8]) -> anyhow::Result<Vec<u8>>
         let (h, p) = rest.split_once('/').unwrap_or((rest, ""));
         (h.to_string(), format!("/{}", p))
     } else {
-        anyhow::bail!(
-            "only plain http:// URLs are supported by the built-in client; \
-             use HTTPS via a reverse proxy or import out-of-band"
-        );
+        anyhow::bail!("only http:// or https:// URLs are supported by the built-in client");
     };
 
     let host_port = if host.contains(':') {
@@ -1193,11 +1290,15 @@ fn http_request(method: &str, url: &str, body: &[u8]) -> anyhow::Result<Vec<u8>>
     let mut stream = TcpStream::connect(&host_port)?;
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-    write!(
-        stream,
-        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Length: {}\r\nConnection: close\r\nUser-Agent: oafctl/0.1\r\n\r\n",
+    let mut head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Length: {}\r\nConnection: close\r\nUser-Agent: oafctl/0.1\r\n",
         body.len()
-    )?;
+    );
+    for (k, v) in headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    write!(stream, "{}", head)?;
     stream.write_all(body)?;
 
     let mut reader = BufReader::new(stream);
@@ -1280,7 +1381,12 @@ impl rustls::client::danger::ServerCertVerifier for NoVerifier {
 
 /// HTTPS (TLS) request via `rustls` + `webpki-roots` (public-CA verification).
 #[cfg(feature = "tls")]
-fn https_request(method: &str, url: &str, body: &[u8]) -> anyhow::Result<Vec<u8>> {
+fn https_request_h(
+    method: &str,
+    url: &str,
+    body: &[u8],
+    headers: &[(&str, &str)],
+) -> anyhow::Result<Vec<u8>> {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpStream;
     use std::sync::Arc;
@@ -1324,11 +1430,15 @@ fn https_request(method: &str, url: &str, body: &[u8]) -> anyhow::Result<Vec<u8>
     let _ = sock.set_write_timeout(Some(Duration::from_secs(30)));
     let mut tls = rustls::StreamOwned::new(conn, sock);
 
-    write!(
-        tls,
-        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Length: {}\r\nConnection: close\r\nUser-Agent: oafctl/0.1\r\n\r\n",
+    let mut head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Length: {}\r\nConnection: close\r\nUser-Agent: oafctl/0.1\r\n",
         body.len()
-    )?;
+    );
+    for (k, v) in headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    write!(tls, "{}", head)?;
     tls.write_all(body)?;
     tls.flush()?;
 
@@ -1351,7 +1461,11 @@ fn https_request(method: &str, url: &str, body: &[u8]) -> anyhow::Result<Vec<u8>
 }
 
 #[cfg(not(feature = "tls"))]
-fn https_request(_method: &str, url: &str, _body: &[u8]) -> anyhow::Result<Vec<u8>> {
-    let _ = url;
+fn https_request_h(
+    _method: &str,
+    _url: &str,
+    _body: &[u8],
+    _headers: &[(&str, &str)],
+) -> anyhow::Result<Vec<u8>> {
     anyhow::bail!("HTTPS is unavailable in this build (enable the `tls` cargo feature)")
 }

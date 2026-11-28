@@ -89,6 +89,26 @@ oafctl -c /etc/oaf/config.toml feature sync --server http://<server>:8700
 
 签名：服务端第三参数传 64 位 hex 密钥后，manifest 带 HMAC-SHA256 签名；终端 `config set global.sign_key <同密钥>` 后 `feature sync` 会验签。
 
+## AI 初判（ai suggest）
+
+用 OpenAI 兼容的 LLM 为未识别流生成候选签名，人工复核后入库：
+
+```bash
+# 1. 导出未识别流
+oafctl -c /etc/oaf/config.toml report --pcap capture.pcap --out report.json
+
+# 2. LLM 生成建议
+export OAF_AI_KEY=sk-...
+oafctl -c /etc/oaf/config.toml ai suggest --report report.json --out suggestions.json
+
+# 或显式指定端点/模型/密钥
+oafctl ai suggest --report report.json \
+  --endpoint https://api.deepseek.com/v1/chat/completions \
+  --model deepseek-chat --api-key sk-...
+```
+
+每条输出含 `suggested_app / suggested_class / suggested_feature / confidence / feature_valid`。默认端点为 DeepSeek，密钥也可用 `--api-key`；HTTPS 需 `--features tls` 构建。
+
 ## OpenWrt / ImmortalWrt 安装
 
 已在 **ImmortalWrt 23.05.2 x86_64** 上实测：`dist/oafctl_0.1.0_x86_64.ipk`（gzipped-tar 包格式，opkg 直接可装）。
