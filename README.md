@@ -152,14 +152,41 @@ oafctl ai suggest --server http://<server>:8700 \
 
 ## OpenWrt / ImmortalWrt 安装
 
-已在 **ImmortalWrt 23.05.2 x86_64** 上实测：`dist/oafctl_0.1.0_x86_64.ipk`（gzipped-tar 包格式，opkg 直接可装）。
+已在 **ImmortalWrt 23.05.2 x86_64** 上实测：`dist/oafctl_0.4.7_x86_64.ipk`（gzipped-tar 包格式，opkg 直接可装）。完整步骤见 [docs/OPENWRT_INSTALL.md](docs/OPENWRT_INSTALL.md)。
+
+### 安装依赖
+
+| 用途 | 需要安装的包 | 说明 |
+|---|---|---|
+| 运行 oafctl 本身 | **无** | 静态 musl 二进制，无运行时依赖 |
+| 流量观测（AF_PACKET） | 无额外包 | 需 root（`CAP_NET_RAW`） |
+| **应用拦截（NFQUEUE）** | `kmod-nfnetlink-queue` | 内核 NFQUEUE 模块（必须） |
+| | `iptables-mod-nfqueue` | iptables 用户态扩展（`-j NFQUEUE`） |
+| | `iptables-nft` / `nftables` | 建队列规则（多数固件已带） |
+
+```sh
+opkg update
+opkg install kmod-nfnetlink-queue iptables-mod-nfqueue
+```
+
+> ⚠️ 内核模块版本须与固件内核一致（如 `5.15.150-1`），opkg 会自动匹配。
+> 部分固件的 `nft` 未编译 `queue` 语句，此时用 `iptables -j NFQUEUE --queue-num N`（依赖上面的 `iptables-mod-nfqueue`）。
+
+### 安装与运行
 
 ```bash
-# 在 OpenWrt 上
-opkg install oafctl_0.1.0_x86_64.ipk
+opkg install oafctl_0.4.7_x86_64.ipk
 oafctl -c /etc/oaf/config.toml status
-oafctl -c /etc/oaf/config.toml feature import feature.txt
-oafctl -c /etc/oaf/config.toml feature list
+
+# 观测模式（默认）：实时抓包 → 应用流量表（不拦）
+oafctl -c /etc/oaf/config.toml run &
+oafctl -c /etc/oaf/config.toml record stats
+
+# 拦截模式：NFQUEUE 裁决，命中 blocked_apps/blocked_classes 的流会被 DROP
+oafctl -c /etc/oaf/config.toml config set global.nfqueue 1
+oafctl -c /etc/oaf/config.toml config set appfilter.blocked_apps '[90000]'
+iptables -I FORWARD -j NFQUEUE --queue-num 1
+/etc/init.d/oafctl restart
 ```
 
 | 路径 | 说明 |
@@ -195,6 +222,7 @@ sh packaging/build-ipk.sh
 - [docs/FEATURE_DB_FORMAT.md](docs/FEATURE_DB_FORMAT.md) — 特征库格式规范
 - [docs/CONFIG_FORMAT.md](docs/CONFIG_FORMAT.md) — 配置 schema
 - [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md) — 全命令参考
+- [docs/OPENWRT_INSTALL.md](docs/OPENWRT_INSTALL.md) — OpenWrt 安装依赖与拦截配置
 
 ## 目录结构
 

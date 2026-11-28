@@ -15,6 +15,8 @@ schema_version = 1
 [global]
 interfaces = []        # 引擎绑定接口（空 = 全部）
 tcp_rst = true         # 丢弃已建连接时发送 TCP RST
+sign_key = ""          # 特征库签名密钥（64 位 hex）
+nfqueue = 0            # NFQUEUE 队列号：0=仅观测(AF_PACKET)，>0=NFQUEUE 拦截
 
 [appfilter]
 enable = true
