@@ -13,8 +13,9 @@ use serde::{Deserialize, Serialize};
 
 use oaf_core::feature::crypto::encrypt_feature_file;
 use oaf_core::feature::db::FeatureDb;
-use oaf_core::feature::format::parse_feature_text;
+use oaf_core::feature::format::{feature_to_text, parse_feature_text};
 use oaf_core::hash::{hex, hmac_sha256, sha256};
+use oaf_core::model::App;
 use oaf_core::report::Report;
 
 use crate::ai::AiConfig;
@@ -80,6 +81,32 @@ pub struct AnnotateReq {
     pub class: String,
     pub feature: String,
     pub confidence: f64,
+}
+
+/// One row of the feature library (as returned by `GET /v1/apps`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AppRow {
+    pub id: u32,
+    pub class_id: u32,
+    pub name: String,
+    /// Comma-joined feature specs.
+    pub feature: String,
+}
+
+/// Create/update a feature-library entry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppUpsertReq {
+    pub id: u32,
+    #[serde(default)]
+    pub class_id: u32,
+    pub name: String,
+    pub feature: String,
+}
+
+/// Delete a feature-library entry by id.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppDeleteReq {
+    pub id: u32,
 }
 
 pub struct Store {
@@ -249,6 +276,91 @@ impl Store {
         cand.ai_feature = Some(req.feature.clone());
         cand.ai_confidence = Some(req.confidence);
         self.save_candidates(&map)?;
+        Ok(())
+    }
+
+    /// List apps in the base feature library.
+    pub fn list_apps(&self) -> Result<Vec<AppRow>> {
+        let db = self.load_base_db()?;
+        let mut rows = Vec::new();
+        for app in &db.apps {
+            let mut feats = Vec::new();
+            for f in &app.features {
+                feats.push(feature_to_text(f).map_err(|e| anyhow::anyhow!("{e}"))?);
+            }
+            rows.push(AppRow {
+                id: app.appid,
+                class_id: app.class_id,
+                name: app.name.clone(),
+                feature: feats.join(","),
+            });
+        }
+        rows.sort_by_key(|r| r.id);
+        Ok(rows)
+    }
+
+    /// Add or replace an app in the base feature library.
+    pub fn upsert_app(&self, req: &AppUpsertReq) -> Result<()> {
+        let name = req.name.trim();
+        if name.is_empty() || name.split_whitespace().count() != 1 {
+            bail!("app name must be a single non-empty token (no spaces)");
+        }
+        if req.id == 0 {
+            bail!("appid must be non-zero");
+        }
+        let mut features = Vec::new();
+        for f in req.feature.split(',') {
+            let f = f.trim();
+            if f.is_empty() {
+                continue;
+            }
+            features.push(parse_feature_text(f).map_err(|e| anyhow::anyhow!("{e}"))?);
+        }
+        if features.is_empty() {
+            bail!("at least one feature spec is required");
+        }
+        let app = App {
+            appid: req.id,
+            name: name.to_string(),
+            class_id: req.class_id,
+            features,
+        };
+        let mut db = self.load_base_db()?;
+        if let Some(existing) = db.apps.iter_mut().find(|a| a.appid == req.id) {
+            *existing = app;
+        } else {
+            db.apps.push(app);
+        }
+        self.save_base_db(&db)?;
+        Ok(())
+    }
+
+    /// Delete an app from the base feature library.
+    pub fn delete_app(&self, id: u32) -> Result<()> {
+        let mut db = self.load_base_db()?;
+        let before = db.apps.len();
+        db.apps.retain(|a| a.appid != id);
+        if db.apps.len() == before {
+            bail!("no such app id: {id}");
+        }
+        self.save_base_db(&db)?;
+        Ok(())
+    }
+
+    fn load_base_db(&self) -> Result<FeatureDb> {
+        let text = fs::read_to_string(self.dir.join("base.txt")).unwrap_or_default();
+        if text.trim().is_empty() {
+            return Ok(FeatureDb {
+                version: "1".into(),
+                ..Default::default()
+            });
+        }
+        FeatureDb::parse(&text).map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
+    fn save_base_db(&self, db: &FeatureDb) -> Result<()> {
+        let text = db.to_plaintext().map_err(|e| anyhow::anyhow!("{e}"))?;
+        fs::write(self.dir.join("base.txt"), text)?;
         Ok(())
     }
 

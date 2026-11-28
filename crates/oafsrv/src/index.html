@@ -3,11 +3,14 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>OAF-Rust 特征库审核台</title>
+<title>OAF-Rust 控制台</title>
 <style>
   :root { color-scheme: light dark; }
   body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; margin: 0; padding: 20px; background: #f6f7f9; color: #1f2328; }
   h1 { font-size: 18px; margin: 0 0 10px; }
+  .tabs { display: flex; gap: 6px; margin-bottom: 12px; }
+  .tab { padding: 6px 16px; border: 1px solid #d0d7de; border-bottom: none; border-radius: 8px 8px 0 0; background: #eef1f4; color: #1f2328; cursor: pointer; font: inherit; }
+  .tab.active { background: #fff; font-weight: 600; }
   .help { background: #eef6ff; border: 1px solid #b6d4fe; color: #0b3b6a; padding: 10px 14px; border-radius: 8px; font-size: 13px; line-height: 1.7; margin-bottom: 14px; }
   .help code { background: #dbeafe; padding: 1px 5px; border-radius: 4px; }
   .bar { display: flex; gap: 8px; align-items: center; margin-bottom: 12px; flex-wrap: wrap; }
@@ -17,7 +20,8 @@
   button.primary:hover { background: #1a5fd0; }
   button.ok { background: #1a7f37; border-color: #1a7f37; color: #fff; }
   button.ok:hover { background: #166b2e; }
-  #msg { font-size: 13px; color: #57606a; margin-left: 6px; }
+  .danger { color: #b42318; }
+  #msg, #appMsg { font-size: 13px; color: #57606a; margin-left: 6px; }
   .card { background: #fff; border: 1px solid #d0d7de; border-radius: 8px; overflow: auto; }
   table { width: 100%; border-collapse: collapse; font-size: 13px; }
   th, td { padding: 7px 9px; text-align: left; border-bottom: 1px solid #eaeef2; white-space: nowrap; }
@@ -30,48 +34,90 @@
 </style>
 </head>
 <body>
-<h1>OAF-Rust 特征库审核台</h1>
+<h1>OAF-Rust 控制台</h1>
 
-<div class="help">
-<b>人工审核流程</b><br>
-① 点 <b>AI 分析</b>：服务端调用 LLM 给候选填「建议应用名 / 类别 / 特征」（需服务端配置 <code>OAFSRV_AI_KEY</code>；未配则跳过，直接手工填）<br>
-② 在表格每行修改 <code>appid</code>、<code>应用名</code>、<code>class</code>、<code>特征</code>（特征格式：<code>tcp:端口:域名:uri:payload</code>，未知填 <code>*</code>）<br>
-③ 点该行 <b>审核</b>：把这条签名加入「待发布队列」<br>
-④ 点顶部 <b>发布</b>：合并所有已审核签名 → 加密 → 生成签名包（终端用 <code>oafctl feature sync</code> 拉取）
+<div class="tabs">
+  <button class="tab active" id="tab-review" onclick="showTab('review')">审核台</button>
+  <button class="tab" id="tab-apps" onclick="showTab('apps')">特征库</button>
 </div>
 
-<div class="bar">
-  <button class="primary" onclick="analyze()">AI 分析</button>
-  <button class="ok" onclick="publish()">发布</button>
-  <button onclick="load()">刷新</button>
-  <span id="msg"></span>
+<!-- ==================== 审核台 ==================== -->
+<div id="view-review">
+  <div class="help">
+    <b>人工审核流程</b><br>
+    ① 点 <b>AI 分析</b>：服务端调用 LLM 给候选填「建议应用名 / 类别 / 特征」（需服务端配置 <code>OAFSRV_AI_KEY</code>；未配则跳过，直接手工填）<br>
+    ② 在表格每行修改 <code>appid</code>、<code>应用名</code>、<code>class</code>、<code>特征</code><br>
+    ③ 点该行 <b>审核</b>：把这条签名加入「待发布队列」<br>
+    ④ 点顶部 <b>发布</b>：合并所有已审核签名 → 加密 → 生成签名包（终端用 <code>oafctl feature sync</code> 拉取）
+  </div>
+  <div class="bar">
+    <button class="primary" onclick="analyze()">AI 分析</button>
+    <button class="ok" onclick="publish()">发布</button>
+    <button onclick="load()">刷新</button>
+    <span id="msg"></span>
+  </div>
+  <div class="card">
+    <table id="tbl">
+      <thead>
+        <tr>
+          <th>proto</th><th>dport</th><th>host</th><th>uri</th><th>count</th>
+          <th>AI 建议</th><th>AI 类别</th><th>置信度</th>
+          <th>appid</th><th>应用名</th><th>class</th><th>特征</th><th>操作</th>
+        </tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+    <div class="empty" id="empty" style="display:none">暂无候选。让终端执行 <code>oafctl report --server http://&lt;本机&gt;:8700</code> 上报未识别流量。</div>
+  </div>
 </div>
 
-<div class="card">
-  <table id="tbl">
-    <thead>
-      <tr>
-        <th>proto</th><th>dport</th><th>host</th><th>uri</th><th>count</th>
-        <th>AI 建议</th><th>AI 类别</th><th>置信度</th>
-        <th>appid</th><th>应用名</th><th>class</th><th>特征</th><th>操作</th>
-      </tr>
-    </thead>
-    <tbody></tbody>
-  </table>
-  <div class="empty" id="empty" style="display:none">暂无候选。让终端执行 <code>oafctl report --server http://&lt;本机&gt;:8700</code> 上报未识别流量。</div>
+<!-- ==================== 特征库 ==================== -->
+<div id="view-apps" style="display:none">
+  <div class="help">
+    <b>特征库管理</b>：直接对基础库（<code>base.txt</code>）做增 / 删 / 改 / 查。<br>
+    填 <code>appid</code>、<code>class_id</code>、<code>应用名</code>、<code>特征</code> 后点 <b>保存</b>（同 appid 覆盖，否则新增）；每行可 <b>编辑</b> / <b>删除</b>。<br>
+    特征格式：<code>tcp:端口:域名:uri:payload</code>，多个特征用英文逗号分隔，未知字段填 <code>*</code>。改完点 <b>发布</b>（审核台）即可让终端 sync 生效。
+  </div>
+  <div class="bar">
+    <input id="a_id" placeholder="appid" size="6">
+    <input id="a_cls" placeholder="class_id" size="3" value="0">
+    <input id="a_name" placeholder="应用名" size="12">
+    <input id="a_feat" placeholder="特征 tcp:443:host:*:*" size="34">
+    <button class="ok" onclick="saveApp()">保存</button>
+    <button onclick="resetAppForm()">清空</button>
+    <button onclick="loadApps()">刷新</button>
+    <span id="appMsg"></span>
+  </div>
+  <div class="card">
+    <table id="appTbl">
+      <thead><tr><th>appid</th><th>class_id</th><th>应用名</th><th>特征</th><th>操作</th></tr></thead>
+      <tbody></tbody>
+    </table>
+    <div class="empty" id="appEmpty" style="display:none">特征库为空。在上面填写并保存，或从审核台审核候选后发布。</div>
+  </div>
 </div>
 
 <script>
 const $ = (s) => document.querySelector(s);
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function setMsg(t) { $('#msg').textContent = t; }
+function setAppMsg(t) { $('#appMsg').textContent = t; }
 function hashName(s) { let h = 0; for (const ch of String(s)) h = (h * 31 + ch.charCodeAt(0)) | 0; return Math.abs(h); }
 
+function showTab(name) {
+  const review = name === 'review';
+  $('#view-review').style.display = review ? 'block' : 'none';
+  $('#view-apps').style.display = review ? 'none' : 'block';
+  $('#tab-review').classList.toggle('active', review);
+  $('#tab-apps').classList.toggle('active', !review);
+  if (review) load(); else loadApps();
+}
+
+/* ---------------- 审核台 ---------------- */
 async function load() {
   setMsg('');
   const rows = await (await fetch('/v1/candidates')).json();
-  const tb = $('#tbl tbody');
-  tb.innerHTML = '';
+  const tb = $('#tbl tbody'); tb.innerHTML = '';
   $('#empty').style.display = rows.length ? 'none' : 'block';
   for (const c of rows) {
     const name = c.ai_app || '';
@@ -121,6 +167,60 @@ async function publish() {
   const r = await fetch('/v1/publish', { method: 'POST' });
   const j = await r.json();
   setMsg(j.version ? '✓ 已发布 v' + j.version + '（' + j.app_count + ' 个应用）' : '✗ 失败: ' + JSON.stringify(j));
+}
+
+/* ---------------- 特征库 ---------------- */
+async function loadApps() {
+  setAppMsg('');
+  const rows = await (await fetch('/v1/apps')).json();
+  const tb = $('#appTbl tbody'); tb.innerHTML = '';
+  $('#appEmpty').style.display = rows.length ? 'none' : 'block';
+  for (const a of rows) {
+    const tr = document.createElement('tr');
+    tr.innerHTML =
+      '<td>' + esc(a.id) + '</td><td>' + esc(a.class_id) + '</td>' +
+      '<td>' + esc(a.name) + '</td><td>' + esc(a.feature) + '</td>' +
+      '<td><button onclick="editApp(' + a.id + ')">编辑</button> <button class="danger" onclick="delApp(' + a.id + ')">删除</button></td>';
+    tb.appendChild(tr);
+    tr.dataset.id = a.id; tr.dataset.cls = a.class_id; tr.dataset.name = a.name; tr.dataset.feature = a.feature;
+  }
+}
+
+function editApp(id) {
+  const tr = document.querySelector('#appTbl tbody tr[data-id="' + id + '"]');
+  if (!tr) return;
+  $('#a_id').value = tr.dataset.id;
+  $('#a_cls').value = tr.dataset.cls;
+  $('#a_name').value = tr.dataset.name;
+  $('#a_feat').value = tr.dataset.feature;
+  setAppMsg('编辑中：' + tr.dataset.name);
+}
+
+function resetAppForm() {
+  $('#a_id').value = ''; $('#a_cls').value = '0'; $('#a_name').value = ''; $('#a_feat').value = '';
+  setAppMsg('');
+}
+
+async function saveApp() {
+  const body = {
+    id: Number($('#a_id').value),
+    class_id: Number($('#a_cls').value) || 0,
+    name: $('#a_name').value,
+    feature: $('#a_feat').value,
+  };
+  if (!body.id || !body.name || !body.feature) { setAppMsg('appid / 应用名 / 特征 必填'); return; }
+  const r = await fetch('/v1/apps', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const j = await r.json();
+  setAppMsg(j.ok ? '✓ 已保存 ' + body.name : '✗ 失败: ' + JSON.stringify(j));
+  if (j.ok) loadApps();
+}
+
+async function delApp(id) {
+  if (!confirm('删除 appid ' + id + ' ？')) return;
+  const r = await fetch('/v1/apps/delete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: id }) });
+  const j = await r.json();
+  setAppMsg(j.ok ? '✓ 已删除 ' + id : '✗ 失败: ' + JSON.stringify(j));
+  if (j.ok) loadApps();
 }
 
 load();

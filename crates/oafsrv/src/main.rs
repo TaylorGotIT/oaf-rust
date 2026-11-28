@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 
-use store::{AnnotateReq, ApproveReq, Store};
+use store::{AnnotateReq, AppDeleteReq, AppUpsertReq, ApproveReq, Store};
 
 /// Embedded single-page review console.
 const INDEX_HTML: &str = include_str!("index.html");
@@ -67,6 +67,9 @@ fn route(store: &Mutex<Store>, req: http::Request) -> http::Response {
         ("POST", "/v1/approve") => approve(&store, &req.body),
         ("POST", "/v1/annotate") => annotate(&store, &req.body),
         ("POST", "/v1/analyze") => analyze(&store),
+        ("GET", "/v1/apps") => apps(&store),
+        ("POST", "/v1/apps") => upsert_app(&store, &req.body),
+        ("POST", "/v1/apps/delete") => delete_app(&store, &req.body),
         ("POST", "/v1/publish") => publish(&store),
         ("GET", "/v1/manifest") => manifest(&store),
         ("GET", "/v1/feature.bin") => feature_bin(&store),
@@ -115,6 +118,33 @@ fn analyze(store: &Store) -> http::Response {
     match store.analyze() {
         Ok(n) => ok(json!({ "ok": true, "analyzed": n })),
         Err(e) => err(500, &format!("{e}")),
+    }
+}
+
+fn apps(store: &Store) -> http::Response {
+    match store.list_apps() {
+        Ok(v) => ok(json!(v)),
+        Err(e) => err(500, &format!("{e}")),
+    }
+}
+
+fn upsert_app(store: &Store, body: &[u8]) -> http::Response {
+    match serde_json::from_slice::<AppUpsertReq>(body) {
+        Ok(req) => match store.upsert_app(&req) {
+            Ok(()) => ok(json!({ "ok": true })),
+            Err(e) => err(400, &format!("{e}")),
+        },
+        Err(e) => err(400, &format!("bad app request: {e}")),
+    }
+}
+
+fn delete_app(store: &Store, body: &[u8]) -> http::Response {
+    match serde_json::from_slice::<AppDeleteReq>(body) {
+        Ok(req) => match store.delete_app(req.id) {
+            Ok(()) => ok(json!({ "ok": true })),
+            Err(e) => err(400, &format!("{e}")),
+        },
+        Err(e) => err(400, &format!("bad app delete request: {e}")),
     }
 }
 
