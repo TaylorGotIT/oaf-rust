@@ -27,6 +27,10 @@
   table { width: 100%; border-collapse: collapse; font-size: 13px; }
   th, td { padding: 7px 9px; text-align: left; border-bottom: 1px solid #eaeef2; white-space: nowrap; }
   th { background: #f6f8fa; font-weight: 600; position: sticky; top: 0; }
+  th.sortable { cursor: pointer; user-select: none; }
+  th.sortable:hover { background: #eaeef2; }
+  th.sorted { color: #1f6feb; }
+  th .arrow { font-size: 11px; }
   tr:last-child td { border-bottom: 0; }
   input { font: inherit; padding: 3px 6px; border: 1px solid #d0d7de; border-radius: 5px; }
   input[type=checkbox] { width: 15px; height: 15px; }
@@ -63,11 +67,7 @@
   </div>
   <div class="bar">
     <input id="rq" placeholder="筛选 host / appid / 端口" size="22" oninput="renderReview()">
-    <select id="rsort" onchange="renderReview()">
-      <option value="count">按次数（多→少）</option>
-      <option value="host">按域名</option>
-      <option value="dport">按端口</option>
-    </select>
+    <span class="muted">点表头排序（再点切换升降序）</span>
     <button class="danger" onclick="deleteNoHost()">删除无域名</button>
     <span id="rstat" class="muted"></span>
   </div>
@@ -76,8 +76,14 @@
       <thead>
         <tr>
           <th><input type="checkbox" id="selAllReview" title="全选" onchange="toggleAll('review', this.checked)"></th>
-          <th>proto</th><th>dport</th><th>host</th><th>uri</th><th>count</th>
-          <th>AI 建议</th><th>AI 类别</th><th>置信度</th>
+          <th class="sortable" data-key="proto" onclick="sortBy('proto')">proto<span class="arrow"></span></th>
+          <th class="sortable" data-key="dport" onclick="sortBy('dport')">dport<span class="arrow"></span></th>
+          <th class="sortable" data-key="host" onclick="sortBy('host')">host<span class="arrow"></span></th>
+          <th class="sortable" data-key="uri_prefix" onclick="sortBy('uri_prefix')">uri<span class="arrow"></span></th>
+          <th class="sortable" data-key="count" onclick="sortBy('count')">count<span class="arrow"></span></th>
+          <th class="sortable" data-key="ai_app" onclick="sortBy('ai_app')">AI 建议<span class="arrow"></span></th>
+          <th class="sortable" data-key="ai_class" onclick="sortBy('ai_class')">AI 类别<span class="arrow"></span></th>
+          <th class="sortable" data-key="ai_confidence" onclick="sortBy('ai_confidence')">置信度<span class="arrow"></span></th>
           <th>appid</th><th>应用名</th><th>class</th><th>特征</th><th>操作</th>
         </tr>
       </thead>
@@ -166,6 +172,18 @@ function checked(cls) {
 
 /* ---------------- 审核台 ---------------- */
 let reviewRows = [];
+let sortKey = 'count';
+let sortDir = -1; // -1 = desc, 1 = asc
+
+function sortBy(key) {
+  if (sortKey === key) {
+    sortDir = -sortDir;
+  } else {
+    sortKey = key;
+    sortDir = (key === 'count' || key === 'dport' || key === 'ai_confidence') ? -1 : 1;
+  }
+  renderReview();
+}
 
 async function load() {
   setMsg('');
@@ -175,7 +193,6 @@ async function load() {
 
 function renderReview() {
   const q = ($('#rq')?.value || '').trim().toLowerCase();
-  const sort = $('#rsort')?.value || 'count';
   let rows = reviewRows.slice();
   if (q) {
     rows = rows.filter((c) =>
@@ -184,9 +201,19 @@ function renderReview() {
       String(c.dport).includes(q) ||
       String(c.count).includes(q));
   }
-  if (sort === 'host') rows.sort((a, b) => (a.host || '~').localeCompare(b.host || '~'));
-  else if (sort === 'dport') rows.sort((a, b) => a.dport - b.dport || (b.count || 0) - (a.count || 0));
-  else rows.sort((a, b) => (b.count || 0) - (a.count || 0));
+  const val = (r) => {
+    switch (sortKey) {
+      case 'count': return r.count || 0;
+      case 'dport': return r.dport || 0;
+      case 'ai_confidence': return r.ai_confidence ?? -1;
+      default: return (r[sortKey] || '').toString().toLowerCase();
+    }
+  };
+  rows.sort((a, b) => {
+    const va = val(a), vb = val(b);
+    if (typeof va === 'number' && typeof vb === 'number') return (va - vb) * sortDir;
+    return String(va).localeCompare(String(vb)) * sortDir;
+  });
 
   const tb = $('#tbl tbody'); tb.innerHTML = '';
   $('#empty').style.display = rows.length ? 'none' : 'block';
@@ -214,6 +241,12 @@ function renderReview() {
   if ($('#rstat')) {
     $('#rstat').textContent = `共 ${reviewRows.length} 条，无域名 ${noHost} 条` + (q ? `，筛选后 ${rows.length} 条` : '');
   }
+  document.querySelectorAll('th[data-key]').forEach((th) => {
+    const active = th.dataset.key === sortKey;
+    th.classList.toggle('sorted', active);
+    const arrow = th.querySelector('.arrow');
+    if (arrow) arrow.textContent = active ? (sortDir < 0 ? ' ▼' : ' ▲') : '';
+  });
 }
 
 async function deleteNoHost() {
