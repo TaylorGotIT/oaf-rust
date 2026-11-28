@@ -299,6 +299,9 @@ pub fn run(cfg: &Config, db: &FeatureDb, queue: u16) -> Result<()> {
 
     let mut flows: BTreeMap<FlowKey, Agg> = BTreeMap::new();
     let mut last_flush = now_secs();
+    let mut unknown = crate::push::UnknownCollector::new();
+    let mut last_push = now_secs();
+    let report_interval = cfg.global.report_interval_secs.max(10);
     let mut dropped = 0u64;
     loop {
         if crate::rules::shutdown_requested() {
@@ -335,6 +338,15 @@ pub fn run(cfg: &Config, db: &FeatureDb, queue: u16) -> Result<()> {
             });
             entry.bytes += pkt.payload.len() as u64 + 40;
             entry.blocked = entry.blocked || blocked;
+            if appid == 0 {
+                unknown.add(
+                    &pkt.protocol.to_string(),
+                    pkt.dst_port,
+                    pkt.host.as_deref(),
+                    pkt.payload.len() as u64 + 40,
+                    now_secs(),
+                );
+            }
         }
 
         let now = now_secs();
@@ -344,6 +356,14 @@ pub fn run(cfg: &Config, db: &FeatureDb, queue: u16) -> Result<()> {
             if dropped > 0 {
                 eprintln!("oafd: nfqueue dropped {dropped} packets so far");
             }
+        }
+        if now >= last_push + report_interval {
+            if let Some(report) = unknown.take(db) {
+                if let Err(e) = crate::push::push(cfg, &report) {
+                    eprintln!("oafd: report push failed: {e:#}");
+                }
+            }
+            last_push = now;
         }
     }
 }

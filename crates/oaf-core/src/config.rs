@@ -28,6 +28,8 @@ pub struct GlobalConfig {
     pub auto_rule: bool,
     /// iptables chain used by the auto-installed rule (e.g. "FORWARD").
     pub nfqueue_chain: String,
+    /// How often unidentified flows are reported to the server, in seconds.
+    pub report_interval_secs: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -89,6 +91,7 @@ impl Default for GlobalConfig {
             nfqueue: 0,
             auto_rule: true,
             nfqueue_chain: "FORWARD".into(),
+            report_interval_secs: 300,
         }
     }
 }

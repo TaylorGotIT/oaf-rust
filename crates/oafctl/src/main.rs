@@ -13,6 +13,8 @@ mod live;
 #[cfg(target_os = "linux")]
 mod nfqueue;
 #[cfg(target_os = "linux")]
+mod push;
+#[cfg(target_os = "linux")]
 mod rules;
 
 use std::fs;
