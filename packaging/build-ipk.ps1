@@ -1,14 +1,15 @@
 # SPDX-License-Identifier: MIT
 # Build an OpenWrt .ipk for oafctl (x86_64 / musl).
 #
-# The .ipk produced here is a *gzipped tar* containing ./debian-binary,
-# ./data.tar.gz and ./control.tar.gz — the ipkg layout that opkg on
-# ImmortalWrt/OpenWrt (e.g. 23.05 x86_64) accepts.
+# The .ipk is a *gzipped tar* containing ./debian-binary, ./data.tar.gz and
+# ./control.tar.gz — the ipkg layout opkg on ImmortalWrt/OpenWrt (e.g. 23.05
+# x86_64) accepts.
+#
+# File modes are written explicitly (binaries 0755, scripts 0755, data 0644)
+# because Windows tar records 0644 for everything.
 #
 # Usage (from repo root, after `cargo build --release --target x86_64-unknown-linux-musl`):
 #   powershell -File packaging/build-ipk.ps1
-#
-# Produces: dist/oafctl_<version>_x86_64.ipk
 param(
     [string]$Binary = "target\x86_64-unknown-linux-musl\release\oafctl",
     [string]$OutDir = "dist",
@@ -108,13 +109,55 @@ start_service() {
 
 Copy-Item $Binary (Join-Path $data "usr\bin\oafctl") -Force
 
-# control.tar.gz and data.tar.gz
-$ctrlTar = Join-Path $stage "control.tar.gz"
-$dataTar = Join-Path $stage "data.tar.gz"
-& tar -czf $ctrlTar -C $control .
-if ($LASTEXITCODE -ne 0) { throw "tar control failed" }
-& tar -czf $dataTar -C $data .
+function Compress-Gzip {
+    param([byte[]]$Bytes, [string]$OutPath)
+    $fs = [System.IO.File]::Create($OutPath)
+    try {
+        $gz = New-Object System.IO.Compression.GZipStream($fs, [System.IO.Compression.CompressionMode]::Compress)
+        try { $gz.Write($Bytes, 0, $Bytes.Length) } finally { $gz.Close() }
+    } finally { $fs.Close() }
+}
+
+# Rewrite mode bits of a plain tar, then recompute header checksums.
+function Set-TarModes {
+    param([byte[]]$Bytes, [hashtable]$Executables)
+    $pos = 0
+    while ($pos + 512 -le $Bytes.Length) {
+        $nonZero = $false
+        for ($i = 0; $i -lt 512; $i++) { if ($Bytes[$pos + $i] -ne 0) { $nonZero = $true; break } }
+        if (-not $nonZero) { break }
+        $name = [System.Text.Encoding]::ASCII.GetString($Bytes, $pos, 100).TrimEnd([char]0)
+        $sizeField = [System.Text.Encoding]::ASCII.GetString($Bytes, $pos + 124, 12).TrimEnd([char]0, [char]0x20)
+        $size = 0
+        if ($sizeField -match '^[0-7]+$') { $size = [Convert]::ToInt64($sizeField, 8) }
+        $mode = "0000644"
+        if ($name.EndsWith("/") -or $Executables.ContainsKey($name)) { $mode = "0000755" }
+        $modeBytes = [System.Text.Encoding]::ASCII.GetBytes($mode.PadRight(8, [char]0))
+        [Array]::Copy($modeBytes, 0, $Bytes, $pos + 100, 8)
+        for ($i = 148; $i -lt 156; $i++) { $Bytes[$pos + $i] = 0x20 }
+        $sum = 0
+        for ($i = 0; $i -lt 512; $i++) { $sum += $Bytes[$pos + $i] }
+        $chk = ([Convert]::ToString($sum, 8)).PadLeft(6, '0') + [char]0 + " "
+        $chkBytes = [System.Text.Encoding]::ASCII.GetBytes($chk)
+        [Array]::Copy($chkBytes, 0, $Bytes, $pos + 148, 8)
+        $pos += 512 + ([int]([math]::Ceiling($size / 512.0)) * 512)
+    }
+    return $Bytes
+}
+
+# data.tar (uncompressed) -> patch modes -> data.tar.gz
+& tar -cf (Join-Path $stage "data.tar") -C $data .
 if ($LASTEXITCODE -ne 0) { throw "tar data failed" }
+$dataTar = [System.IO.File]::ReadAllBytes((Join-Path $stage "data.tar"))
+$dataTar = Set-TarModes -Bytes $dataTar -Executables @{ "./usr/bin/oafctl" = $true; "./etc/init.d/oafctl" = $true }
+Compress-Gzip -Bytes $dataTar -OutPath (Join-Path $stage "data.tar.gz")
+
+# control.tar (uncompressed) -> patch modes -> control.tar.gz
+& tar -cf (Join-Path $stage "control.tar") -C $control .
+if ($LASTEXITCODE -ne 0) { throw "tar control failed" }
+$ctrlTarB = [System.IO.File]::ReadAllBytes((Join-Path $stage "control.tar"))
+$ctrlTarB = Set-TarModes -Bytes $ctrlTarB -Executables @{ "./postinst" = $true; "./prerm" = $true }
+Compress-Gzip -Bytes $ctrlTarB -OutPath (Join-Path $stage "control.tar.gz")
 
 # debian-binary
 [System.IO.File]::WriteAllText((Join-Path $stage "debian-binary"), "2.0`n", [System.Text.Encoding]::ASCII)
