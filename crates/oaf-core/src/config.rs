@@ -30,6 +30,9 @@ pub struct GlobalConfig {
     pub nfqueue_chain: String,
     /// How often unidentified flows are reported to the server, in seconds.
     pub report_interval_secs: u64,
+    /// The device's own addresses. Traffic to/from these is the router itself
+    /// (DNS, updates, sync) and is skipped: no matching, records or uploads.
+    pub local_ips: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -95,6 +98,7 @@ impl Default for GlobalConfig {
             auto_rule: true,
             nfqueue_chain: "FORWARD".into(),
             report_interval_secs: 300,
+            local_ips: Vec::new(),
         }
     }
 }

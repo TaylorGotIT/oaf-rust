@@ -320,6 +320,15 @@ pub fn run(cfg: &Config, db: &FeatureDb, queue: u16) -> Result<()> {
             return Ok(());
         }
         if let Some((verdict, pkt)) = q.process(cfg, db)? {
+            // Skip the router's own traffic (DNS, updates, sync).
+            if cfg
+                .global
+                .local_ips
+                .iter()
+                .any(|ip| ip == &pkt.src_ip || ip == &pkt.dst_ip)
+            {
+                continue;
+            }
             let blocked = matches!(verdict, Verdict::Block { .. });
             if blocked {
                 dropped += 1;

@@ -182,6 +182,15 @@ pub fn run_capture(cfg: Config, db: FeatureDb) -> Result<()> {
                     .as_deref()
                     .and_then(|b| parse_raw_ip(b).ok().flatten());
                 if let Some(pkt) = parsed {
+                    // Skip the router's own traffic (DNS, updates, sync).
+                    if cfg
+                        .global
+                        .local_ips
+                        .iter()
+                        .any(|ip| ip == &pkt.src_ip || ip == &pkt.dst_ip)
+                    {
+                        continue;
+                    }
                     let src_mac = mac_of(&frame.data);
                     // DNS responses teach (client, resolved IP) -> domain.
                     if pkt.src_port == 53 {
