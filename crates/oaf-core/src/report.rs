@@ -82,6 +82,8 @@ pub fn extract_unknown_bytes(bytes: &[u8], db: &FeatureDb) -> Result<Vec<Unknown
     let dns = collect_dns(bytes)?;
 
     let mut reader = PcapReader::parse(bytes)?;
+    // Reassemble split ClientHellos so large browser handshakes yield an SNI.
+    let mut streams = crate::stream::StreamCache::new();
     // Key: (proto, dport, host, uri_prefix, fingerprint)
     let mut map: BTreeMap<FlowKey, Agg> = BTreeMap::new();
 
@@ -93,10 +95,10 @@ pub fn extract_unknown_bytes(bytes: &[u8], db: &FeatureDb) -> Result<Vec<Unknown
         if pkt.dst_port == 53 || pkt.src_port == 53 {
             continue;
         }
-        // Fall back to the DNS cache when the packet carries no cleartext host.
-        let host = pkt
-            .host
-            .clone()
+        // Reassembled SNI first, then the single-packet host, then DNS cache.
+        let host = streams
+            .feed(&pkt, rec.ts_sec)
+            .or_else(|| pkt.host.clone())
             .or_else(|| dns.lookup(&pkt.dst_ip, rec.ts_sec).map(|s| s.to_string()));
 
         let ctx = MatchContext {
@@ -111,7 +113,10 @@ pub fn extract_unknown_bytes(bytes: &[u8], db: &FeatureDb) -> Result<Vec<Unknown
         }
 
         let proto = pkt.protocol.to_string();
-        let host = host.as_deref().map(normalize_host);
+        let host = host
+            .as_deref()
+            .map(normalize_host)
+            .filter(|h| !h.is_empty());
         let uri = pkt.uri.as_deref().map(uri_prefix);
         let fp = payload_fingerprint(&pkt.payload);
         let key = (
