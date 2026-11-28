@@ -32,6 +32,35 @@ pub struct Suggestion {
     pub reason: String,
 }
 
+/// One flow to analyze in a batch request.
+#[derive(Debug, Clone)]
+pub struct BatchInput {
+    pub id: u32,
+    pub proto: String,
+    pub dport: u16,
+    pub host: Option<String>,
+    pub uri: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+struct BatchItem {
+    id: u32,
+    app: String,
+    #[serde(default)]
+    class: String,
+    #[serde(default)]
+    feature: String,
+    #[serde(default)]
+    confidence: f64,
+    #[serde(default)]
+    reason: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct BatchReply {
+    items: Vec<BatchItem>,
+}
+
 impl AiConfig {
     /// Build from the environment; returns `None` when no key is configured.
     pub fn from_env() -> Option<Self> {
@@ -55,32 +84,8 @@ impl AiConfig {
         })
     }
 
-    /// Ask the model for a signature suggestion for one flow.
-    pub fn analyze(
-        &self,
-        proto: &str,
-        dport: u16,
-        host: Option<&str>,
-        uri: Option<&str>,
-        fp: Option<&str>,
-    ) -> Result<Suggestion> {
-        let prompt = format!(
-            "Identify this unidentified network flow for a DPI / app-control system.\n\
-             proto={}\ndport={}\nhost={}\nuri={}\npayload_sha256={}\n\n\
-             IMPORTANT: output exactly one JSON object and nothing else — no \
-             markdown fences, no numbering, no explanation before or after.\n\
-             Shape: \
-             {{\"app\":\"name\",\"class\":\"category\",\"feature\":\"proto:port:host:uri:payload\",\
-             \"confidence\":0.0,\"reason\":\"...\"}}. \
-             In `feature`, use concrete values where known and `*` for unknown fields, \
-             e.g. \"tcp:443:example.com:/api/*:*\".",
-            proto,
-            dport,
-            host.unwrap_or("*"),
-            uri.unwrap_or("*"),
-            fp.unwrap_or("*"),
-        );
-
+    /// One chat-completion call, returning the assistant content.
+    fn chat(&self, prompt: &str) -> Result<String> {
         let body = json!({
             "model": self.model,
             "messages": [
@@ -97,28 +102,86 @@ impl AiConfig {
             ("Authorization", auth.as_str()),
         ];
         let resp = oaf_core::client::request(&self.tls, "POST", &self.endpoint, &body, &headers)?;
-
         let v: serde_json::Value = serde_json::from_slice(&resp)?;
         let content = v["choices"][0]["message"]["content"]
             .as_str()
             .ok_or_else(|| anyhow!("unexpected LLM response (no choices[0].message.content)"))?;
-        let content = strip_code_fence(content);
-        // Models sometimes wrap the object in prose or extra fences: take the
-        // first complete JSON object instead of trusting the whole payload.
-        let json = extract_first_json_object(content).unwrap_or(content);
-        match serde_json::from_str(json) {
-            Ok(s) => Ok(s),
-            Err(e) => {
-                eprintln!("oafsrv: AI raw content: {content}");
-                Err(anyhow!("LLM JSON parse failed: {e}"))
-            }
+        Ok(content.to_string())
+    }
+
+    /// Analyze many flows in **one** model call (much lower token cost than
+    /// one request per flow: the system prompt and overhead are paid once).
+    pub fn analyze_batch(&self, items: &[BatchInput]) -> Result<Vec<(u32, Suggestion)>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
         }
+        let list = items
+            .iter()
+            .map(|i| {
+                format!(
+                    "#{} proto={} dport={} host={} uri={}",
+                    i.id,
+                    i.proto,
+                    i.dport,
+                    i.host.as_deref().unwrap_or("*"),
+                    i.uri.as_deref().unwrap_or("*"),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let prompt = format!(
+            "Identify these unidentified network flows for a DPI / app-control system.\n\n\
+             {list}\n\n\
+             Output ONLY one JSON object of the form \
+             {{\"items\":[{{\"id\":1,\"app\":\"name\",\"class\":\"category\",\
+             \"feature\":\"proto:port:host:uri:payload\",\"confidence\":0.0,\"reason\":\"...\"}}]}} \
+             with exactly one item per `#id`, and nothing else — no markdown, no prose. \
+             In `feature`, use concrete values where known and `*` for unknown fields, \
+             e.g. \"tcp:443:example.com:*:*\"."
+        );
+        let content = self.chat(&prompt)?;
+        let c = strip_code_fence(&content);
+        let json = extract_first_json_value(c).unwrap_or(c);
+        if let Ok(reply) = serde_json::from_str::<BatchReply>(json) {
+            return Ok(to_pairs(reply.items));
+        }
+        if let Ok(arr) = serde_json::from_str::<Vec<BatchItem>>(json) {
+            return Ok(to_pairs(arr));
+        }
+        eprintln!("oafsrv: AI batch raw content: {content}");
+        Err(anyhow!("LLM JSON parse failed (batch)"))
     }
 }
 
-/// Extract the first balanced `{...}` object from `s` (string-aware).
-fn extract_first_json_object(s: &str) -> Option<&str> {
-    let start = s.find('{')?;
+fn to_pairs(items: Vec<BatchItem>) -> Vec<(u32, Suggestion)> {
+    items
+        .into_iter()
+        .map(|b| {
+            (
+                b.id,
+                Suggestion {
+                    app: b.app,
+                    class: b.class,
+                    feature: b.feature,
+                    confidence: b.confidence,
+                    reason: b.reason,
+                },
+            )
+        })
+        .collect()
+}
+
+fn strip_code_fence(s: &str) -> &str {
+    let s = s.trim();
+    let s = s.strip_prefix("```json").unwrap_or(s);
+    let s = s.strip_prefix("```").unwrap_or(s);
+    let s = s.strip_suffix("```").unwrap_or(s);
+    s.trim()
+}
+
+/// Extract the first balanced JSON value (`{...}` or `[...]`) from `s`.
+fn extract_first_json_value(s: &str) -> Option<&str> {
+    let start = s.find(['{', '['])?;
     let bytes = s.as_bytes();
     let mut depth = 0usize;
     let mut in_str = false;
@@ -136,9 +199,9 @@ fn extract_first_json_object(s: &str) -> Option<&str> {
         }
         match c {
             b'"' => in_str = true,
-            b'{' => depth += 1,
-            b'}' => {
-                depth -= 1;
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
                 if depth == 0 {
                     return Some(&s[start..=i]);
                 }
@@ -149,10 +212,24 @@ fn extract_first_json_object(s: &str) -> Option<&str> {
     None
 }
 
-fn strip_code_fence(s: &str) -> &str {
-    let s = s.trim();
-    let s = s.strip_prefix("```json").unwrap_or(s);
-    let s = s.strip_prefix("```").unwrap_or(s);
-    let s = s.strip_suffix("```").unwrap_or(s);
-    s.trim()
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_wrapped_array() {
+        let s = "Here are the results:\n```json\n{\"items\":[{\"id\":1,\"app\":\"A\"}]}\n```";
+        let j = extract_first_json_value(strip_code_fence(s)).unwrap();
+        let r: BatchReply = serde_json::from_str(j).unwrap();
+        assert_eq!(r.items.len(), 1);
+        assert_eq!(r.items[0].app, "A");
+    }
+
+    #[test]
+    fn extracts_plain_object_with_prose_around() {
+        let s = "Sure! {\"app\":\"X\",\"class\":\"c\",\"feature\":\"f\",\"confidence\":0.5,\"reason\":\"r\"} done";
+        let j = extract_first_json_value(s).unwrap();
+        let sug: Suggestion = serde_json::from_str(j).unwrap();
+        assert_eq!(sug.app, "X");
+    }
 }

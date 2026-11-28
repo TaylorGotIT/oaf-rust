@@ -412,36 +412,54 @@ impl Store {
     }
 
     /// Run the configured LLM over candidates that have no AI suggestion yet.
+    ///
+    /// All candidates go in a single request (much cheaper than one request
+    /// per flow); only very large sets are chunked to bound the context.
     pub fn analyze(&self) -> Result<usize> {
         let ai = self
             .ai
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("AI is not configured (set OAFSRV_AI_KEY)"))?;
         let mut map = self.load_candidates()?;
+        let ids: Vec<String> = map
+            .iter()
+            .filter(|(_, c)| c.ai_app.is_none())
+            .map(|(id, _)| id.clone())
+            .collect();
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let inputs: Vec<crate::ai::BatchInput> = ids
+            .iter()
+            .enumerate()
+            .filter_map(|(i, id)| {
+                map.get(id).map(|c| crate::ai::BatchInput {
+                    id: i as u32,
+                    proto: c.proto.clone(),
+                    dport: c.dport,
+                    host: c.host.clone(),
+                    uri: c.uri_prefix.clone(),
+                })
+            })
+            .collect();
         let mut n = 0;
-        for c in map.values_mut() {
-            if c.ai_app.is_some() {
-                continue;
-            }
-            match ai.analyze(
-                &c.proto,
-                c.dport,
-                c.host.as_deref(),
-                c.uri_prefix.as_deref(),
-                c.payload_fingerprint.as_deref(),
-            ) {
-                Ok(sug) => {
-                    c.ai_app = Some(sug.app);
-                    c.ai_class = Some(sug.class);
-                    c.ai_feature = Some(sug.feature);
-                    c.ai_confidence = Some(sug.confidence);
-                    c.ai_reason = Some(sug.reason);
-                    n += 1;
+        for chunk in inputs.chunks(80) {
+            match ai.analyze_batch(chunk) {
+                Ok(results) => {
+                    for (idx, sug) in results {
+                        if let Some(id) = ids.get(idx as usize) {
+                            if let Some(c) = map.get_mut(id) {
+                                c.ai_app = Some(sug.app);
+                                c.ai_class = Some(sug.class);
+                                c.ai_feature = Some(sug.feature);
+                                c.ai_confidence = Some(sug.confidence);
+                                c.ai_reason = Some(sug.reason);
+                                n += 1;
+                            }
+                        }
+                    }
                 }
-                Err(e) => eprintln!(
-                    "oafsrv: AI analyze failed for {}:{} host={:?}: {e:#}",
-                    c.proto, c.dport, c.host
-                ),
+                Err(e) => eprintln!("oafsrv: AI batch failed: {e:#}"),
             }
         }
         if n > 0 {
