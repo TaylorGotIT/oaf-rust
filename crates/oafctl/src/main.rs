@@ -8,6 +8,9 @@
 mod ai;
 mod output;
 
+#[cfg(target_os = "linux")]
+mod live;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1282,12 +1285,22 @@ fn cmd_run(cli: &Cli, r: &RunCmd) -> anyhow::Result<()> {
             print(cli, &serde_json::to_value(&stats)?);
         }
         None => {
-            // Keep a supervised daemon alive and auto-sync the feature
-            // library once per day at `server.sync_at` (local time).
+            // Keep a supervised daemon alive: live capture (Linux) feeds the
+            // traffic table, plus a daily feature-library auto-sync.
             let cfg = load_config(cli)?;
             let db = load_combined_db(cli)?;
+            #[cfg(target_os = "linux")]
+            {
+                let cfg2 = cfg.clone();
+                let db2 = db.clone();
+                std::thread::spawn(move || {
+                    if let Err(e) = live::run_capture(cfg2, db2) {
+                        eprintln!("oafd: live capture stopped: {e:#}");
+                    }
+                });
+            }
             eprintln!(
-                "oafd: engine started (idle) — {} apps loaded, appfilter={}",
+                "oafd: engine started — {} apps loaded, appfilter={}",
                 db.app_count(),
                 cfg.appfilter.enable
             );

@@ -1,0 +1,222 @@
+// SPDX-License-Identifier: MIT
+//! Linux live capture via AF_PACKET (raw socket) + classification + recording.
+//!
+//! Requires root / CAP_NET_RAW. This is the userspace path from the plan: it
+//! feeds the real-time application traffic table that `oafctl record stats`
+//! exposes. Verdict enforcement (NFQUEUE) is a later step; this backend only
+//! observes.
+
+use std::collections::BTreeMap;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{bail, Context, Result};
+use oaf_core::capture::{CaptureBackend, Frame};
+use oaf_core::config::Config;
+use oaf_core::feature::db::FeatureDb;
+use oaf_core::matcher::MatchContext;
+use oaf_core::packet::parse_ethernet;
+use oaf_core::record::{FlowRecord, RecordStore};
+use oaf_core::rule::{app_verdict, Verdict};
+
+/// AF_PACKET raw-socket capture backend.
+pub struct LiveBackend {
+    fd: libc::c_int,
+}
+
+impl LiveBackend {
+    /// Open a raw capture socket; `interface` empty = all interfaces.
+    pub fn open(interface: Option<&str>) -> Result<Self> {
+        unsafe {
+            let proto = (libc::ETH_P_ALL as u16).to_be() as i32;
+            let fd = libc::socket(libc::AF_PACKET, libc::SOCK_RAW, proto);
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error())
+                    .context("socket(AF_PACKET) failed (need root / CAP_NET_RAW)");
+            }
+
+            // 1s timeout so the loop can flush records periodically.
+            let tv = libc::timeval {
+                tv_sec: 1,
+                tv_usec: 0,
+            };
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_RCVTIMEO,
+                &tv as *const libc::timeval as *const libc::c_void,
+                std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+            );
+
+            if let Some(name) = interface {
+                let cname = std::ffi::CString::new(name).context("bad interface name")?;
+                let ifindex = libc::if_nametoindex(cname.as_ptr());
+                if ifindex == 0 {
+                    libc::close(fd);
+                    bail!("unknown interface: {name}");
+                }
+                let mut addr: libc::sockaddr_ll = std::mem::zeroed();
+                addr.sll_family = libc::AF_PACKET as u16;
+                addr.sll_protocol = (libc::ETH_P_ALL as u16).to_be();
+                addr.sll_ifindex = ifindex as i32;
+                let rc = libc::bind(
+                    fd,
+                    &addr as *const libc::sockaddr_ll as *const libc::sockaddr,
+                    std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t,
+                );
+                if rc < 0 {
+                    libc::close(fd);
+                    return Err(std::io::Error::last_os_error()).context("bind(AF_PACKET) failed");
+                }
+            }
+            Ok(LiveBackend { fd })
+        }
+    }
+}
+
+impl CaptureBackend for LiveBackend {
+    fn next_frame(&mut self) -> Result<Option<Frame>> {
+        let mut buf = vec![0u8; 65536];
+        let n = unsafe { libc::recv(self.fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) {
+                return Ok(None);
+            }
+            return Err(err).context("recv(AF_PACKET) failed");
+        }
+        buf.truncate(n as usize);
+        Ok(Some(Frame {
+            ts_sec: now_secs(),
+            data: buf,
+        }))
+    }
+
+    fn label(&self) -> &str {
+        "live"
+    }
+}
+
+impl Drop for LiveBackend {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.fd);
+        }
+    }
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+struct Agg {
+    appid: u32,
+    app_name: String,
+    src_mac: String,
+    bytes: u64,
+    blocked: bool,
+}
+
+type FlowKey = (String, String, u16, String, u32);
+
+/// Run the live capture loop forever, flushing per-flow records every 10s.
+pub fn run_capture(cfg: Config, db: FeatureDb) -> Result<()> {
+    let iface = cfg.global.interfaces.first().map(|s| s.as_str());
+    let mut backend = LiveBackend::open(iface)?;
+    let store = RecordStore::new(&cfg.record.data_path);
+    eprintln!(
+        "oafd: live capture on {} ({} apps, record dir {})",
+        iface.unwrap_or("*"),
+        db.app_count(),
+        cfg.record.data_path
+    );
+
+    let mut flows: BTreeMap<FlowKey, Agg> = BTreeMap::new();
+    let mut last_flush = now_secs();
+    loop {
+        match backend.next_frame() {
+            Ok(Some(frame)) => {
+                if let Ok(Some(pkt)) = parse_ethernet(&frame.data) {
+                    let src_mac = mac_of(&frame.data);
+                    let ctx = MatchContext {
+                        protocol: pkt.protocol,
+                        dest_port: Some(pkt.dst_port),
+                        payload: &pkt.payload,
+                        host: pkt.host.as_deref(),
+                        uri: pkt.uri.as_deref(),
+                    };
+                    let app = db.match_app(&ctx);
+                    let (appid, app_name) = app
+                        .map(|a| (a.appid, a.name.clone()))
+                        .unwrap_or((0, "unknown".to_string()));
+                    let blocked = matches!(app_verdict(&cfg, app), Verdict::Block { .. });
+                    let key = (
+                        pkt.src_ip.clone(),
+                        pkt.dst_ip.clone(),
+                        pkt.dst_port,
+                        pkt.protocol.to_string(),
+                        appid,
+                    );
+                    let entry = flows.entry(key).or_insert(Agg {
+                        appid,
+                        app_name,
+                        src_mac,
+                        bytes: 0,
+                        blocked,
+                    });
+                    entry.bytes += pkt.payload.len() as u64 + 40; // ~wire size
+                    entry.blocked = entry.blocked || blocked;
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("oafd: capture error: {e:#}");
+                return Err(e);
+            }
+        }
+
+        let now = now_secs();
+        if now >= last_flush + 10 {
+            flush(&store, &mut flows, now);
+            last_flush = now;
+        }
+    }
+}
+
+fn flush(store: &RecordStore, flows: &mut BTreeMap<FlowKey, Agg>, now: u64) {
+    for ((src_ip, dst_ip, dst_port, proto, _appid), agg) in flows.iter() {
+        let rec = FlowRecord {
+            timestamp: now,
+            src_mac: agg.src_mac.clone(),
+            src_ip: src_ip.clone(),
+            dst_ip: dst_ip.clone(),
+            dst_port: *dst_port,
+            protocol: proto.clone(),
+            appid: agg.appid,
+            app_name: agg.app_name.clone(),
+            bytes: agg.bytes,
+            blocked: agg.blocked,
+        };
+        if let Err(e) = store.append(&rec) {
+            eprintln!("oafd: record write failed: {e}");
+        }
+    }
+    flows.clear();
+}
+
+fn mac_of(frame: &[u8]) -> String {
+    if frame.len() >= 12 {
+        let m = &frame[6..12];
+        format!(
+            "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+            m[0], m[1], m[2], m[3], m[4], m[5]
+        )
+    } else {
+        String::new()
+    }
+}

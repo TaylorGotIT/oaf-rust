@@ -6,6 +6,7 @@
 //! plus a dependency-free packet/pcap parser. It has no OpenWrt/UCI/kernel-
 //! module dependencies and is driven by the `oafctl` command-line front end.
 
+pub mod capture;
 pub mod client;
 pub mod config;
 pub mod dns;
