@@ -7,12 +7,16 @@
 <style>
   :root { color-scheme: light dark; }
   body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; margin: 0; padding: 20px; background: #f6f7f9; color: #1f2328; }
-  h1 { font-size: 18px; margin: 0 0 14px; }
+  h1 { font-size: 18px; margin: 0 0 10px; }
+  .help { background: #eef6ff; border: 1px solid #b6d4fe; color: #0b3b6a; padding: 10px 14px; border-radius: 8px; font-size: 13px; line-height: 1.7; margin-bottom: 14px; }
+  .help code { background: #dbeafe; padding: 1px 5px; border-radius: 4px; }
   .bar { display: flex; gap: 8px; align-items: center; margin-bottom: 12px; flex-wrap: wrap; }
   button { font: inherit; padding: 5px 12px; border: 1px solid #d0d7de; border-radius: 6px; background: #fff; cursor: pointer; }
   button:hover { background: #f3f4f6; }
   button.primary { background: #1f6feb; border-color: #1f6feb; color: #fff; }
   button.primary:hover { background: #1a5fd0; }
+  button.ok { background: #1a7f37; border-color: #1a7f37; color: #fff; }
+  button.ok:hover { background: #166b2e; }
   #msg { font-size: 13px; color: #57606a; margin-left: 6px; }
   .card { background: #fff; border: 1px solid #d0d7de; border-radius: 8px; overflow: auto; }
   table { width: 100%; border-collapse: collapse; font-size: 13px; }
@@ -27,25 +31,36 @@
 </head>
 <body>
 <h1>OAF-Rust 特征库审核台</h1>
+
+<div class="help">
+<b>人工审核流程</b><br>
+① 点 <b>AI 分析</b>：服务端调用 LLM 给候选填「建议应用名 / 类别 / 特征」（需服务端配置 <code>OAFSRV_AI_KEY</code>；未配则跳过，直接手工填）<br>
+② 在表格每行修改 <code>appid</code>、<code>应用名</code>、<code>class</code>、<code>特征</code>（特征格式：<code>tcp:端口:域名:uri:payload</code>，未知填 <code>*</code>）<br>
+③ 点该行 <b>审核</b>：把这条签名加入「待发布队列」<br>
+④ 点顶部 <b>发布</b>：合并所有已审核签名 → 加密 → 生成签名包（终端用 <code>oafctl feature sync</code> 拉取）
+</div>
+
 <div class="bar">
   <button class="primary" onclick="analyze()">AI 分析</button>
-  <button onclick="publish()">发布</button>
+  <button class="ok" onclick="publish()">发布</button>
   <button onclick="load()">刷新</button>
   <span id="msg"></span>
 </div>
+
 <div class="card">
   <table id="tbl">
     <thead>
       <tr>
         <th>proto</th><th>dport</th><th>host</th><th>uri</th><th>count</th>
-        <th>AI app</th><th>class</th><th>conf</th><th>reason</th>
-        <th>appid</th><th>name</th><th>feature</th><th></th>
+        <th>AI 建议</th><th>AI 类别</th><th>置信度</th>
+        <th>appid</th><th>应用名</th><th>class</th><th>特征</th><th>操作</th>
       </tr>
     </thead>
     <tbody></tbody>
   </table>
-  <div class="empty" id="empty" style="display:none">暂无候选，先让终端 `report --server` 上报。</div>
+  <div class="empty" id="empty" style="display:none">暂无候选。让终端执行 <code>oafctl report --server http://&lt;本机&gt;:8700</code> 上报未识别流量。</div>
 </div>
+
 <script>
 const $ = (s) => document.querySelector(s);
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -67,14 +82,14 @@ async function load() {
       '<td>' + esc(c.proto) + '</td><td>' + esc(c.dport) + '</td>' +
       '<td>' + esc(c.host || '*') + '</td><td>' + esc(c.uri_prefix || '*') + '</td>' +
       '<td>' + esc(c.count) + '</td>' +
-      '<td>' + (c.ai_app ? '<span class="pill">' + esc(c.ai_app) + '</span>' : '<span class="muted">—</span>') + '</td>' +
+      '<td title="' + esc(c.ai_reason || '') + '">' + (c.ai_app ? '<span class="pill">' + esc(c.ai_app) + '</span>' : '<span class="muted">—</span>') + '</td>' +
       '<td>' + esc(c.ai_class || '—') + '</td>' +
       '<td>' + esc(c.ai_confidence ?? '—') + '</td>' +
-      '<td class="muted">' + esc(c.ai_reason || '') + '</td>' +
       '<td><input id="appid_' + esc(c.id) + '" value="' + esc(appid) + '" size="6"></td>' +
       '<td><input id="name_' + esc(c.id) + '" value="' + esc(name) + '" size="10"></td>' +
+      '<td><input id="cls_' + esc(c.id) + '" value="0" size="3"></td>' +
       '<td><input id="feat_' + esc(c.id) + '" value="' + esc(feature) + '" size="26"></td>' +
-      '<td><button onclick="approve(\'' + esc(c.id) + '\')">审核</button></td>';
+      '<td><button class="ok" onclick="approve(\'' + esc(c.id) + '\')">审核</button></td>';
     tb.appendChild(tr);
   }
 }
@@ -83,20 +98,21 @@ async function approve(id) {
   const body = {
     id: id,
     appid: Number($('#appid_' + id).value) || 900000,
-    class_id: 0,
+    class_id: Number($('#cls_' + id).value) || 0,
     name: $('#name_' + id).value,
     feature: $('#feat_' + id).value,
   };
+  if (!body.name || !body.feature) { setMsg('应用名和特征不能为空'); return; }
   const r = await fetch('/v1/approve', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   const j = await r.json();
-  setMsg(j.ok ? '已审核并加入待发布: ' + body.name : '失败: ' + JSON.stringify(j));
+  setMsg(j.ok ? '✓ 已审核并加入待发布: ' + body.name + ' / ' + body.feature : '✗ 失败: ' + JSON.stringify(j));
 }
 
 async function analyze() {
   setMsg('AI 分析中…');
   const r = await fetch('/v1/analyze', { method: 'POST' });
   const j = await r.json();
-  setMsg(j.ok ? 'AI 分析完成，新增 ' + j.analyzed + ' 条建议' : '失败: ' + JSON.stringify(j));
+  setMsg(j.ok ? '✓ AI 分析完成，新增 ' + j.analyzed + ' 条建议' : '✗ 失败: ' + JSON.stringify(j));
   load();
 }
 
@@ -104,7 +120,7 @@ async function publish() {
   setMsg('发布中…');
   const r = await fetch('/v1/publish', { method: 'POST' });
   const j = await r.json();
-  setMsg(j.version ? '已发布 v' + j.version + '（' + j.app_count + ' 个应用）' : '失败: ' + JSON.stringify(j));
+  setMsg(j.version ? '✓ 已发布 v' + j.version + '（' + j.app_count + ' 个应用）' : '✗ 失败: ' + JSON.stringify(j));
 }
 
 load();
