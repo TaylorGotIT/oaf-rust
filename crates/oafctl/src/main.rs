@@ -672,46 +672,8 @@ fn cmd_feature(cli: &Cli, cmd: &FeatureSub) -> anyhow::Result<()> {
             );
         }
         FeatureSub::Sync { server } => {
-            let base = server.trim_end_matches('/');
-            let manifest_bytes = download(&format!("{base}/v1/manifest"))?;
-            let m: serde_json::Value = serde_json::from_slice(&manifest_bytes)?;
-            let version = m["version"].as_str().unwrap_or("").to_string();
-            let expected_sha = m["sha256"].as_str().unwrap_or("").to_string();
-            let signature = m["signature"].as_str().map(str::to_string);
-            let url_path = m["url"].as_str().unwrap_or("/v1/feature.bin").to_string();
-
-            let bin = download(&format!("{base}{url_path}"))?;
-
-            // Verify the HMAC signature when the server signed the manifest.
-            if let Some(sig) = &signature {
-                let cfg = load_config(cli)?;
-                let key = oaf_core::hash::parse_hex_32(&cfg.global.sign_key).ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "manifest is signed but no sign_key is configured \
-                         (set global.sign_key to the 64-char hex key)"
-                    )
-                })?;
-                let msg = format!("{version}:{expected_sha}");
-                let expect =
-                    oaf_core::hash::hex(&oaf_core::hash::hmac_sha256(&key, msg.as_bytes()));
-                if expect != *sig {
-                    anyhow::bail!("signature verification failed");
-                }
-            }
-
-            if !expected_sha.is_empty() {
-                let actual = oaf_core::hash::hex(&oaf_core::hash::sha256(&bin));
-                if actual != expected_sha {
-                    anyhow::bail!("sha256 mismatch: manifest={expected_sha} actual={actual}");
-                }
-            }
-            let db = FeatureDb::from_encrypted(&bin)?; // validate (decrypt + parse)
-            install_feature_bin(cli, &bin)?;
-            println!(
-                "synced feature db to version {} ({} apps)",
-                db.version,
-                db.app_count()
-            );
+            let (version, apps) = sync_from_server(cli, server)?;
+            println!("synced feature db to version {version} ({apps} apps)");
         }
         FeatureSub::Custom(c) => cmd_custom(cli, &c.cmd)?,
         FeatureSub::Test { pcap, top } => {
@@ -1263,7 +1225,8 @@ fn cmd_run(cli: &Cli, r: &RunCmd) -> anyhow::Result<()> {
         }
         None => {
             // Keep a supervised daemon alive. Live NFQUEUE enforcement is a
-            // follow-up; for now the service stays up and reports its load.
+            // follow-up; meanwhile the daemon also auto-syncs the feature
+            // library from the configured signature server.
             let cfg = load_config(cli)?;
             let db = load_combined_db(cli)?;
             eprintln!(
@@ -1271,8 +1234,37 @@ fn cmd_run(cli: &Cli, r: &RunCmd) -> anyhow::Result<()> {
                 db.app_count(),
                 cfg.appfilter.enable
             );
+
+            let auto = cfg.server.auto_sync && !cfg.server.url.is_empty();
+            let interval = cfg.server.sync_interval_secs;
+            let server = cfg.server.url.clone();
+            if auto {
+                eprintln!("oafd: auto-sync enabled ({server}, every {interval}s)");
+            }
+            let mut last_sync = 0u64;
             loop {
-                std::thread::sleep(std::time::Duration::from_secs(3600));
+                if auto {
+                    let now = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let due = last_sync == 0 || (interval > 0 && now >= last_sync + interval);
+                    if due {
+                        match sync_from_server(cli, &server) {
+                            Ok((v, n)) => {
+                                eprintln!("oafd: auto-synced feature db to {v} ({n} apps)")
+                            }
+                            Err(e) => eprintln!("oafd: auto-sync failed: {e:#}"),
+                        }
+                        last_sync = now;
+                    }
+                }
+                let tick = if interval == 0 {
+                    60
+                } else {
+                    interval.clamp(1, 60)
+                };
+                std::thread::sleep(std::time::Duration::from_secs(tick));
             }
         }
     }
@@ -1282,6 +1274,46 @@ fn cmd_run(cli: &Cli, r: &RunCmd) -> anyhow::Result<()> {
 // ---------------------------------------------------------------------------
 // Feature DB install + pcap analysis helpers
 // ---------------------------------------------------------------------------
+
+/// Pull the manifest + bundle from a server, verify it, and install it.
+/// Returns `(version, app_count)`.
+fn sync_from_server(cli: &Cli, server: &str) -> anyhow::Result<(String, usize)> {
+    let base = server.trim_end_matches('/');
+    let manifest_bytes = download(&format!("{base}/v1/manifest"))?;
+    let m: serde_json::Value = serde_json::from_slice(&manifest_bytes)?;
+    let version = m["version"].as_str().unwrap_or("").to_string();
+    let expected_sha = m["sha256"].as_str().unwrap_or("").to_string();
+    let signature = m["signature"].as_str().map(str::to_string);
+    let url_path = m["url"].as_str().unwrap_or("/v1/feature.bin").to_string();
+
+    let bin = download(&format!("{base}{url_path}"))?;
+
+    // Verify the HMAC signature when the server signed the manifest.
+    if let Some(sig) = &signature {
+        let cfg = load_config(cli)?;
+        let key = oaf_core::hash::parse_hex_32(&cfg.global.sign_key).ok_or_else(|| {
+            anyhow::anyhow!(
+                "manifest is signed but no sign_key is configured \
+                 (set global.sign_key to the 64-char hex key)"
+            )
+        })?;
+        let msg = format!("{version}:{expected_sha}");
+        let expect = oaf_core::hash::hex(&oaf_core::hash::hmac_sha256(&key, msg.as_bytes()));
+        if expect != *sig {
+            anyhow::bail!("signature verification failed");
+        }
+    }
+
+    if !expected_sha.is_empty() {
+        let actual = oaf_core::hash::hex(&oaf_core::hash::sha256(&bin));
+        if actual != expected_sha {
+            anyhow::bail!("sha256 mismatch: manifest={expected_sha} actual={actual}");
+        }
+    }
+    let db = FeatureDb::from_encrypted(&bin)?; // validate (decrypt + parse)
+    install_feature_bin(cli, &bin)?;
+    Ok((db.version.clone(), db.app_count()))
+}
 
 fn install_feature_bin(cli: &Cli, bytes: &[u8]) -> anyhow::Result<()> {
     let target = feature_bin_path(cli);

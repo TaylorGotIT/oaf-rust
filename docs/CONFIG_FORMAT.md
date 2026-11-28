@@ -32,6 +32,11 @@ app_valid_time = 3
 history_data_size = 10
 data_path = "/var/lib/oaf"   # 流记录目录
 
+[server]                     # 签名服务器 + 自动同步
+url = ""                     # 例如 "http://192.168.75.14:8700"；留空则关闭自动同步
+sync_interval_secs = 3600    # 守护进程重新拉取间隔（0 = 只在启动时同步一次）
+auto_sync = true             # oafctl run 时是否自动同步
+
 whitelist_domains = []  # 豁免域名列表
 devices = []            # [{mac, name, user_id}]
 ```

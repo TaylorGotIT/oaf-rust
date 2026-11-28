@@ -74,7 +74,8 @@ fn route(store: &Mutex<Store>, req: http::Request) -> http::Response {
         ("POST", "/v1/apps/delete") => delete_app(&store, &req.body),
         ("POST", "/v1/publish") => publish(&store),
         ("GET", "/v1/manifest") => manifest(&store),
-        ("GET", "/v1/feature.bin") => feature_bin(&store),
+        ("GET", "/v1/feature.bin") => feature_bin(&store, &req.peer, req.user_agent.as_deref()),
+        ("GET", "/v1/syncs") => syncs(&store),
         _ => http::Response::not_found(),
     }
 }
@@ -191,10 +192,24 @@ fn manifest(store: &Store) -> http::Response {
     }
 }
 
-fn feature_bin(store: &Store) -> http::Response {
+fn feature_bin(store: &Store, ip: &str, ua: Option<&str>) -> http::Response {
     match store.feature_bin() {
-        Some(bin) => http::Response::binary(200, bin),
+        Some(bin) => {
+            // Record the client sync (who pulled which version when).
+            let version = store.manifest().map(|m| m.version).unwrap_or_default();
+            if let Err(e) = store.record_sync(ip, ua, &version) {
+                eprintln!("oafsrv: failed to record sync: {e}");
+            }
+            http::Response::binary(200, bin)
+        }
         None => http::Response::not_found(),
+    }
+}
+
+fn syncs(store: &Store) -> http::Response {
+    match store.list_syncs(200) {
+        Ok(v) => ok(json!(v)),
+        Err(e) => err(500, &format!("{e}")),
     }
 }
 

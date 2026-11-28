@@ -63,6 +63,17 @@ pub struct Manifest {
     pub signature: Option<String>,
 }
 
+/// One client feature-database sync (bundle download) event.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncEvent {
+    pub ts: u64,
+    pub ip: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
+    /// The bundle version the client downloaded.
+    pub version: String,
+}
+
 /// Approval request body: turn a candidate into a concrete signature.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApproveReq {
@@ -495,5 +506,34 @@ impl Store {
 
     pub fn feature_bin(&self) -> Option<Vec<u8>> {
         fs::read(self.dir.join("feature.bin")).ok()
+    }
+
+    /// Record one client sync (a bundle download).
+    pub fn record_sync(&self, ip: &str, ua: Option<&str>, version: &str) -> Result<()> {
+        let ev = SyncEvent {
+            ts: Self::now(),
+            ip: ip.to_string(),
+            user_agent: ua.map(str::to_string),
+            version: version.to_string(),
+        };
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.dir.join("syncs.jsonl"))?;
+        serde_json::to_writer(&mut f, &ev)?;
+        f.write_all(b"\n")?;
+        Ok(())
+    }
+
+    /// List the most recent sync events (newest first).
+    pub fn list_syncs(&self, limit: usize) -> Result<Vec<SyncEvent>> {
+        let text = fs::read_to_string(self.dir.join("syncs.jsonl")).unwrap_or_default();
+        let mut all: Vec<SyncEvent> = text
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        all.reverse();
+        all.truncate(limit);
+        Ok(all)
     }
 }

@@ -53,6 +53,27 @@ pub struct RecordConfig {
     pub data_path: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ServerConfig {
+    /// Signature server base URL, e.g. `http://192.168.75.14:8700`.
+    pub url: String,
+    /// Re-sync interval in seconds (0 disables the periodic loop).
+    pub sync_interval_secs: u64,
+    /// Sync once when the daemon starts.
+    pub auto_sync: bool,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        ServerConfig {
+            url: String::new(),
+            sync_interval_secs: 3600,
+            auto_sync: true,
+        }
+    }
+}
+
 impl Default for GlobalConfig {
     fn default() -> Self {
         GlobalConfig {
@@ -103,6 +124,7 @@ pub struct Config {
     pub appfilter: AppFilterConfig,
     pub macfilter: MacFilterConfig,
     pub record: RecordConfig,
+    pub server: ServerConfig,
     /// Domains exempt from application filtering.
     pub whitelist_domains: Vec<String>,
     /// Known devices (MAC -> name/user).
@@ -117,6 +139,7 @@ impl Default for Config {
             appfilter: AppFilterConfig::default(),
             macfilter: MacFilterConfig::default(),
             record: RecordConfig::default(),
+            server: ServerConfig::default(),
             whitelist_domains: Vec::new(),
             devices: Vec::new(),
         }

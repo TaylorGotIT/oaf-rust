@@ -13,6 +13,10 @@ pub struct Request {
     pub method: String,
     pub path: String,
     pub body: Vec<u8>,
+    /// Client IP address (for sync logs).
+    pub peer: String,
+    /// Client `User-Agent` header, when present.
+    pub user_agent: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -89,6 +93,10 @@ where
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(10)))
         .ok();
+    let peer = stream
+        .peer_addr()
+        .map(|a| a.ip().to_string())
+        .unwrap_or_default();
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
     let header_end = loop {
@@ -113,9 +121,12 @@ where
     let path = parts.next().unwrap_or("/").to_string();
 
     let mut content_length = 0usize;
+    let mut user_agent = None;
     for line in lines {
         if let Some(v) = line.strip_prefix("Content-Length:") {
             content_length = v.trim().parse().unwrap_or(0);
+        } else if let Some(v) = line.strip_prefix("User-Agent:") {
+            user_agent = Some(v.trim().to_string());
         }
     }
 
@@ -128,7 +139,13 @@ where
         body.extend_from_slice(&tmp[..n]);
     }
 
-    let response = handler(Request { method, path, body });
+    let response = handler(Request {
+        method,
+        path,
+        body,
+        peer,
+        user_agent,
+    });
     write_response(&mut stream, &response)
 }
 

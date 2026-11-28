@@ -41,6 +41,7 @@
 <div class="tabs">
   <button class="tab active" id="tab-review" onclick="showTab('review')">审核台</button>
   <button class="tab" id="tab-apps" onclick="showTab('apps')">特征库</button>
+  <button class="tab" id="tab-syncs" onclick="showTab('syncs')">同步日志</button>
 </div>
 
 <!-- ==================== 审核台 ==================== -->
@@ -106,6 +107,25 @@
   </div>
 </div>
 
+<!-- ==================== 同步日志 ==================== -->
+<div id="view-syncs" style="display:none">
+  <div class="help">
+    <b>同步日志</b>：记录客户端每次拉取特征库的时间 / IP / 版本 / User-Agent。终端执行
+    <code>oafctl feature sync</code> 或守护进程自动同步时会产生记录。
+  </div>
+  <div class="bar">
+    <button onclick="loadSyncs()">刷新</button>
+    <span id="syncMsg"></span>
+  </div>
+  <div class="card">
+    <table id="syncTbl">
+      <thead><tr><th>时间</th><th>客户端 IP</th><th>版本</th><th>User-Agent</th></tr></thead>
+      <tbody></tbody>
+    </table>
+    <div class="empty" id="syncEmpty" style="display:none">暂无同步记录。</div>
+  </div>
+</div>
+
 <script>
 const $ = (s) => document.querySelector(s);
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -115,11 +135,15 @@ function hashName(s) { let h = 0; for (const ch of String(s)) h = (h * 31 + ch.c
 
 function showTab(name) {
   const review = name === 'review';
+  const apps = name === 'apps';
+  const syncs = name === 'syncs';
   $('#view-review').style.display = review ? 'block' : 'none';
-  $('#view-apps').style.display = review ? 'none' : 'block';
+  $('#view-apps').style.display = apps ? 'block' : 'none';
+  $('#view-syncs').style.display = syncs ? 'block' : 'none';
   $('#tab-review').classList.toggle('active', review);
-  $('#tab-apps').classList.toggle('active', !review);
-  if (review) load(); else loadApps();
+  $('#tab-apps').classList.toggle('active', apps);
+  $('#tab-syncs').classList.toggle('active', syncs);
+  if (review) load(); else if (apps) loadApps(); else loadSyncs();
 }
 
 function toggleAll(scope, on) {
@@ -278,6 +302,19 @@ async function batchDeleteApps() {
   const j = await r.json();
   setAppMsg(j.ok ? ('✓ 已删除 ' + j.deleted + ' 个应用') : ('✗ ' + JSON.stringify(j)));
   if (j.ok) loadApps();
+}
+
+/* ---------------- 同步日志 ---------------- */
+async function loadSyncs() {
+  const rows = await (await fetch('/v1/syncs')).json();
+  const tb = $('#syncTbl tbody'); tb.innerHTML = '';
+  $('#syncEmpty').style.display = rows.length ? 'none' : 'block';
+  for (const s of rows) {
+    const t = new Date(s.ts * 1000).toLocaleString();
+    const tr = document.createElement('tr');
+    tr.innerHTML = '<td>' + esc(t) + '</td><td>' + esc(s.ip) + '</td><td>' + esc(s.version) + '</td><td>' + esc(s.user_agent || '') + '</td>';
+    tb.appendChild(tr);
+  }
 }
 
 load();

@@ -78,6 +78,11 @@ record_time = 3
 app_valid_time = 3
 history_data_size = 10
 data_path = "/var/lib/oaf"
+
+[server]
+url = ""
+sync_interval_secs = 3600
+auto_sync = true
 EOF
 
 cat > "$DATA/etc/init.d/oafctl" <<'EOF'
