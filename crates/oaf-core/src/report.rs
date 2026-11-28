@@ -66,8 +66,9 @@ struct Agg {
     last: u64,
 }
 
-/// Grouping key: (proto, dport, host, uri_prefix, fingerprint).
-type FlowKey = (String, u16, Option<String>, Option<String>, Option<String>);
+/// Grouping key: (proto, dport, host). URI prefix and payload fingerprint are
+/// recorded as samples of the first packet, not part of the key.
+type FlowKey = (String, u16, Option<String>);
 
 /// Read a pcap file and aggregate its unidentified flows.
 pub fn extract_unknown(path: &Path, db: &FeatureDb) -> Result<Vec<UnknownFlow>> {
@@ -120,21 +121,15 @@ pub fn extract_unknown_bytes(bytes: &[u8], db: &FeatureDb) -> Result<Vec<Unknown
             .as_deref()
             .map(normalize_host)
             .filter(|h| !h.is_empty());
-        let uri = pkt.uri.as_deref().map(uri_prefix);
-        let fp = payload_fingerprint(&pkt.payload);
-        let key = (
-            proto.clone(),
-            pkt.dst_port,
-            host.clone(),
-            uri.clone(),
-            fp.clone(),
-        );
+        // Group per flow endpoint (proto/port/host); URI and fingerprint are
+        // sampled from the first packet of each group.
+        let key = (proto.clone(), pkt.dst_port, host.clone());
         let entry = map.entry(key).or_insert_with(|| Agg {
             proto,
             dport: pkt.dst_port,
             host,
-            uri,
-            fp,
+            uri: pkt.uri.as_deref().map(uri_prefix),
+            fp: payload_fingerprint(&pkt.payload),
             count: 0,
             bytes: 0,
             first: rec.ts_sec,
