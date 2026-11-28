@@ -356,8 +356,11 @@ enum AiSub {
     /// Suggest signatures for unidentified flows using an OpenAI-compatible LLM.
     Suggest {
         /// Report JSON produced by `oafctl report --out`.
-        #[arg(long, value_name = "FILE")]
-        report: PathBuf,
+        #[arg(long, value_name = "FILE", conflicts_with = "server")]
+        report: Option<PathBuf>,
+        /// Signature server to fetch candidates from (and annotate/approve).
+        #[arg(long, value_name = "URL", conflicts_with = "report")]
+        server: Option<String>,
         /// Chat-completions endpoint.
         #[arg(long, default_value = "https://api.deepseek.com/v1/chat/completions")]
         endpoint: String,
@@ -367,6 +370,18 @@ enum AiSub {
         /// Model name.
         #[arg(long, default_value = "deepseek-chat")]
         model: String,
+        /// Upload suggestions to the server's candidates (requires --server).
+        #[arg(long, requires = "server")]
+        annotate: bool,
+        /// Approve suggestions above --min-confidence directly (requires --server).
+        #[arg(long, requires = "server")]
+        approve: bool,
+        /// Confidence threshold for --approve.
+        #[arg(long, default_value_t = 0.8)]
+        min_confidence: f64,
+        /// Class id used when approving.
+        #[arg(long, default_value_t = 0)]
+        class_id: u32,
         /// Write suggestions JSON to a file instead of stdout.
         #[arg(short, long, value_name = "FILE")]
         out: Option<PathBuf>,
@@ -1078,58 +1093,159 @@ fn cmd_report(cli: &Cli, r: &ReportCmd) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// One input row for AI analysis (from a report flow or a server candidate).
+struct AiInput {
+    id: Option<String>,
+    proto: String,
+    dport: u16,
+    host: Option<String>,
+    uri: Option<String>,
+    fp: Option<String>,
+}
+
+/// Stable synthetic app id from an app name (for direct AI approval).
+fn appid_for(name: &str) -> u32 {
+    let h = oaf_core::hash::sha256(name.as_bytes());
+    let n = u32::from_be_bytes([h[0], h[1], h[2], h[3]]);
+    900_000 + (n % 100_000)
+}
+
 fn cmd_ai(cli: &Cli, cmd: &AiSub) -> anyhow::Result<()> {
     match cmd {
         AiSub::Suggest {
             report,
+            server,
             endpoint,
             api_key,
             model,
+            annotate,
+            approve,
+            min_confidence,
+            class_id,
             out,
         } => {
-            let bytes = fs::read(report)?;
-            let report: oaf_core::report::Report = serde_json::from_slice(&bytes)?;
             let key = api_key
                 .clone()
                 .or_else(|| std::env::var("OAF_AI_KEY").ok())
                 .ok_or_else(|| anyhow::anyhow!("missing --api-key (or set OAF_AI_KEY)"))?;
             let client = ai::AiClient::new(endpoint, &key, model);
+            let base = server.as_ref().map(|s| s.trim_end_matches('/').to_string());
+
+            let inputs: Vec<AiInput> = if let Some(rep_path) = report {
+                let bytes = fs::read(rep_path)?;
+                let rep: oaf_core::report::Report = serde_json::from_slice(&bytes)?;
+                rep.flows
+                    .into_iter()
+                    .map(|f| AiInput {
+                        id: None,
+                        proto: f.proto,
+                        dport: f.dport,
+                        host: f.host,
+                        uri: f.uri_prefix,
+                        fp: f.payload_fingerprint,
+                    })
+                    .collect()
+            } else if let Some(srv) = &base {
+                let bytes = download(&format!("{srv}/v1/candidates"))?;
+                let cands: Vec<ai::RemoteCandidate> = serde_json::from_slice(&bytes)?;
+                cands
+                    .into_iter()
+                    .map(|c| AiInput {
+                        id: Some(c.id),
+                        proto: c.proto,
+                        dport: c.dport,
+                        host: c.host,
+                        uri: c.uri_prefix,
+                        fp: c.payload_fingerprint,
+                    })
+                    .collect()
+            } else {
+                anyhow::bail!("one of --report or --server is required");
+            };
+
             let mut rows = Vec::new();
-            for flow in &report.flows {
-                match client.analyze(flow) {
+            let mut annotated = 0usize;
+            let mut approved = 0usize;
+            for input in &inputs {
+                match client.analyze_fields(
+                    &input.proto,
+                    input.dport,
+                    input.host.as_deref(),
+                    input.uri.as_deref(),
+                    input.fp.as_deref(),
+                ) {
                     Ok(sug) => {
                         let valid = parse_feature_text(&sug.feature).is_ok();
-                        rows.push(json!({
-                            "proto": flow.proto,
-                            "dport": flow.dport,
-                            "host": flow.host,
+                        let mut note = String::new();
+                        if let (Some(srv), Some(id)) = (&base, &input.id) {
+                            if *annotate {
+                                let body = json!({
+                                    "id": id,
+                                    "app": sug.app,
+                                    "class": sug.class,
+                                    "feature": sug.feature,
+                                    "confidence": sug.confidence,
+                                })
+                                .to_string();
+                                match http_post(&format!("{srv}/v1/annotate"), body.as_bytes()) {
+                                    Ok(_) => annotated += 1,
+                                    Err(e) => note = format!("annotate failed: {e}"),
+                                }
+                            }
+                            if *approve && valid && sug.confidence >= *min_confidence {
+                                let body = json!({
+                                    "id": id,
+                                    "appid": appid_for(&sug.app),
+                                    "class_id": class_id,
+                                    "name": sug.app,
+                                    "feature": sug.feature,
+                                })
+                                .to_string();
+                                match http_post(&format!("{srv}/v1/approve"), body.as_bytes()) {
+                                    Ok(_) => approved += 1,
+                                    Err(e) => note = format!("approve failed: {e}"),
+                                }
+                            }
+                        }
+                        let mut row = json!({
+                            "proto": input.proto,
+                            "dport": input.dport,
+                            "host": input.host,
                             "suggested_app": sug.app,
                             "suggested_class": sug.class,
                             "suggested_feature": sug.feature,
                             "confidence": sug.confidence,
                             "feature_valid": valid,
                             "reason": sug.reason,
-                        }));
+                        });
+                        if !note.is_empty() {
+                            row["note"] = json!(note);
+                        }
+                        rows.push(row);
                     }
                     Err(e) => rows.push(json!({
-                        "proto": flow.proto,
-                        "dport": flow.dport,
-                        "host": flow.host,
+                        "proto": input.proto,
+                        "dport": input.dport,
+                        "host": input.host,
                         "error": e.to_string(),
                     })),
                 }
             }
+
             let value = Value::Array(rows);
             match out {
                 Some(path) => {
                     fs::write(path, serde_json::to_string_pretty(&value)?)?;
                     println!(
                         "wrote {} AI suggestions to {}",
-                        report.flows.len(),
+                        inputs.len(),
                         path.display()
                     );
                 }
                 None => print(cli, &value),
+            }
+            if annotated > 0 || approved > 0 {
+                println!("annotated {annotated}, approved {approved}");
             }
             Ok(())
         }

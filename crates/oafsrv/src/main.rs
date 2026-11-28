@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 
-use store::{ApproveReq, Store};
+use store::{AnnotateReq, ApproveReq, Store};
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -55,6 +55,7 @@ fn route(store: &Mutex<Store>, req: http::Request) -> http::Response {
         ("POST", "/v1/report") => ingest(&store, &req.body),
         ("GET", "/v1/candidates") => candidates(&store),
         ("POST", "/v1/approve") => approve(&store, &req.body),
+        ("POST", "/v1/annotate") => annotate(&store, &req.body),
         ("POST", "/v1/publish") => publish(&store),
         ("GET", "/v1/manifest") => manifest(&store),
         ("GET", "/v1/feature.bin") => feature_bin(&store),
@@ -86,6 +87,16 @@ fn approve(store: &Store, body: &[u8]) -> http::Response {
             Err(e) => err(400, &format!("{e}")),
         },
         Err(e) => err(400, &format!("bad approve request: {e}")),
+    }
+}
+
+fn annotate(store: &Store, body: &[u8]) -> http::Response {
+    match serde_json::from_slice::<AnnotateReq>(body) {
+        Ok(req) => match store.annotate(&req) {
+            Ok(()) => ok(json!({ "ok": true })),
+            Err(e) => err(400, &format!("{e}")),
+        },
+        Err(e) => err(400, &format!("bad annotate request: {e}")),
     }
 }
 

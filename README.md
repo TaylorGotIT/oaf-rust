@@ -77,6 +77,7 @@ oafctl -c /etc/oaf/config.toml report --pcap capture.pcap --server http://<serve
 # 服务端 HTTP API
 GET  /v1/candidates   查看聚合候选（含建议签名）
 POST /v1/approve      审核：候选 → 签名  {"id","appid","class_id","name","feature"}
+POST /v1/annotate     回填 AI 建议  {"id","app","class","feature","confidence"}
 POST /v1/publish      发布：加密 + manifest + sha256
 GET  /v1/manifest     当前 manifest（version / sha256 / url）
 GET  /v1/feature.bin  加密库产物
@@ -108,6 +109,15 @@ oafctl ai suggest --report report.json \
 ```
 
 每条输出含 `suggested_app / suggested_class / suggested_feature / confidence / feature_valid`。默认端点为 DeepSeek，密钥也可用 `--api-key`；HTTPS 需 `--features tls` 构建。
+
+直接对接签名服务器（拉候选 → LLM → 回填 `ai_*` → 高置信直接审核）：
+
+```bash
+oafctl ai suggest --server http://<server>:8700 \
+  --annotate --approve --min-confidence 0.8
+```
+
+`--annotate` 调 `POST /v1/annotate` 把建议写入候选（`ai_app/ai_class/ai_feature/ai_confidence`），`--approve` 对置信度达标的建议直接 `POST /v1/approve` 入库。
 
 ## OpenWrt / ImmortalWrt 安装
 

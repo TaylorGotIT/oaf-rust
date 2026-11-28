@@ -35,6 +35,14 @@ pub struct Candidate {
     pub bytes: u64,
     pub first_seen: u64,
     pub last_seen: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_class: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_feature: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_confidence: Option<f64>,
 }
 
 /// The published bundle manifest (downloaded by terminals).
@@ -58,6 +66,16 @@ pub struct ApproveReq {
     pub class_id: u32,
     pub name: String,
     pub feature: String,
+}
+
+/// AI annotation: attach a suggested app/class/signature to a candidate.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnnotateReq {
+    pub id: String,
+    pub app: String,
+    pub class: String,
+    pub feature: String,
+    pub confidence: f64,
 }
 
 pub struct Store {
@@ -169,6 +187,10 @@ impl Store {
                 bytes: 0,
                 first_seen: flow.first_seen,
                 last_seen: flow.last_seen,
+                ai_app: None,
+                ai_class: None,
+                ai_feature: None,
+                ai_confidence: None,
             });
             entry.count += flow.count;
             entry.bytes += flow.bytes;
@@ -202,6 +224,20 @@ impl Store {
             .append(true)
             .open(self.dir.join("pending.txt"))?;
         f.write_all(line.as_bytes())?;
+        Ok(())
+    }
+
+    /// Attach an AI suggestion to a candidate (visible in `/v1/candidates`).
+    pub fn annotate(&self, req: &AnnotateReq) -> Result<()> {
+        let mut map = self.load_candidates()?;
+        let cand = map
+            .get_mut(&req.id)
+            .with_context(|| format!("no such candidate id: {}", req.id))?;
+        cand.ai_app = Some(req.app.clone());
+        cand.ai_class = Some(req.class.clone());
+        cand.ai_feature = Some(req.feature.clone());
+        cand.ai_confidence = Some(req.confidence);
+        self.save_candidates(&map)?;
         Ok(())
     }
 

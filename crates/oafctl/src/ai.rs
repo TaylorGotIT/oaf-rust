@@ -8,8 +8,6 @@ use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use oaf_core::report::UnknownFlow;
-
 /// One AI suggestion for an unidentified flow.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Suggestion {
@@ -18,6 +16,20 @@ pub struct Suggestion {
     pub feature: String,
     pub confidence: f64,
     pub reason: String,
+}
+
+/// A candidate as returned by `GET /v1/candidates` on the signature server.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RemoteCandidate {
+    pub id: String,
+    pub proto: String,
+    pub dport: u16,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub uri_prefix: Option<String>,
+    #[serde(default)]
+    pub payload_fingerprint: Option<String>,
 }
 
 /// OpenAI-compatible chat-completions client.
@@ -36,8 +48,15 @@ impl AiClient {
         }
     }
 
-    /// Ask the model for a signature suggestion for a single flow.
-    pub fn analyze(&self, flow: &UnknownFlow) -> Result<Suggestion> {
+    /// Ask the model for a signature suggestion for one flow.
+    pub fn analyze_fields(
+        &self,
+        proto: &str,
+        dport: u16,
+        host: Option<&str>,
+        uri: Option<&str>,
+        fp: Option<&str>,
+    ) -> Result<Suggestion> {
         let prompt = format!(
             "Identify this unidentified network flow for a DPI / app-control system.\n\
              proto={}\ndport={}\nhost={}\nuri={}\npayload_sha256={}\n\n\
@@ -46,11 +65,11 @@ impl AiClient {
              \"confidence\":0.0,\"reason\":\"...\"}}. \
              In `feature`, use concrete values where known and `*` for unknown fields, \
              e.g. \"tcp:443:example.com:/api/*:*\".",
-            flow.proto,
-            flow.dport,
-            flow.host.as_deref().unwrap_or("*"),
-            flow.uri_prefix.as_deref().unwrap_or("*"),
-            flow.payload_fingerprint.as_deref().unwrap_or("*"),
+            proto,
+            dport,
+            host.unwrap_or("*"),
+            uri.unwrap_or("*"),
+            fp.unwrap_or("*"),
         );
 
         let body = json!({
@@ -118,27 +137,15 @@ mod tests {
         format!("http://{addr}/v1/chat/completions")
     }
 
-    fn sample_flow() -> UnknownFlow {
-        UnknownFlow {
-            proto: "tcp".into(),
-            dport: 443,
-            host: Some("example.com".into()),
-            uri_prefix: Some("/api".into()),
-            payload_fingerprint: Some("abc".into()),
-            count: 1,
-            bytes: 10,
-            first_seen: 0,
-            last_seen: 0,
-        }
-    }
-
     #[test]
     fn parses_openai_style_response() {
         let endpoint = mock_server(
             r#"{"choices":[{"message":{"content":"{\"app\":\"Example\",\"class\":\"Tools\",\"feature\":\"tcp:443:example.com:*:*\",\"confidence\":0.9,\"reason\":\"http api\"}"}}]}"#,
         );
         let client = AiClient::new(&endpoint, "test-key", "test-model");
-        let sug = client.analyze(&sample_flow()).unwrap();
+        let sug = client
+            .analyze_fields("tcp", 443, Some("example.com"), Some("/api"), Some("abc"))
+            .unwrap();
         assert_eq!(sug.app, "Example");
         assert_eq!(sug.class, "Tools");
         assert_eq!(sug.feature, "tcp:443:example.com:*:*");
