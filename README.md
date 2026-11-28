@@ -21,6 +21,8 @@ cargo build --release
 
 Windows 上若使用 GNU 工具链（无 MSVC / MinGW binutils），仓库已内置 `.cargo/config.toml`，用 `rust-lld` 自包含链接，直接 `cargo build` 即可。
 
+启用 **HTTPS（TLS）客户端**：`cargo build --features tls`（需 C 编译器，用于编译 `ring`；建议在 Linux 上构建）。默认构建只支持 `http://`。
+
 ## 快速开始
 
 ```bash
@@ -104,13 +106,17 @@ oafctl -c /etc/oaf/config.toml feature list
 | `/etc/init.d/oafctl` | procd 服务（`oafctl run`） |
 | `/var/lib/oaf` | 流记录目录 |
 
-自行打包（Windows / 任意 Linux）：
+自行打包（Linux，含 TLS，需 OpenWrt SDK 的 musl gcc）：
 
 ```bash
-cargo build --release --target x86_64-unknown-linux-musl
-powershell -File packaging/build-ipk.ps1
-# 产物：dist/oafctl_0.1.0_x86_64.ipk
+rustup target add x86_64-unknown-linux-musl
+CC_x86_64_unknown_linux_musl=x86_64-openwrt-linux-musl-gcc \
+  cargo build -p oafctl --release --target x86_64-unknown-linux-musl --features tls
+sh packaging/build-ipk.sh
+# 产物：dist/oafctl_<version>_x86_64.ipk
 ```
+
+> Windows 上可用 `powershell -File packaging/build-ipk.ps1`（无 TLS，因 `ring` 需 C 编译器）。
 
 > 包格式为 **gzipped tar**（内含 `./debian-binary`、`./data.tar.gz`、`./control.tar.gz`），与 ImmortalWrt/OpenWrt 的 opkg 兼容；打包脚本会显式写入 0755/0644 权限位。
 
