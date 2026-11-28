@@ -5,7 +5,7 @@ After=network-online.target
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/oafsrv %h/oaf-srv-data 127.0.0.1:8700
+ExecStart=%h/.local/bin/oafsrv %h/oaf-srv-data 0.0.0.0:8700
 EnvironmentFile=-%h/.config/oaf-srv.env
 Restart=on-failure
 RestartSec=3
