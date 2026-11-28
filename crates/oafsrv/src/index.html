@@ -301,6 +301,7 @@ async function load() {
 }
 
 function renderReview() {
+  const keep = new Set(checked('sel-review')); // preserve selection across re-render
   const q = ($('#rq')?.value || '').trim().toLowerCase();
   let rows = reviewRows.slice();
   if (q) {
@@ -332,7 +333,7 @@ function renderReview() {
     const appid = name ? 900000 + (hashName(name) % 100000) : '';
     const tr = document.createElement('tr');
     tr.innerHTML =
-      '<td><input type="checkbox" class="sel-review" data-id="' + esc(c.id) + '"></td>' +
+      '<td><input type="checkbox" class="sel-review" data-id="' + esc(c.id) + '"' + (keep.has(c.id) ? ' checked' : '') + '></td>' +
       '<td>' + esc(c.proto) + '</td><td>' + esc(c.dport) + '</td>' +
       '<td>' + esc(c.host || '*') + '</td><td>' + esc(c.uri_prefix || '*') + '</td>' +
       '<td>' + esc(c.count) + '</td>' +

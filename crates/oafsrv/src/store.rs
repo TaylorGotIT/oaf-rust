@@ -186,6 +186,17 @@ impl Store {
         }
     }
 
+    /// Hosts pointing at an intranet address (`192.168.1.5:8700`, `[fd00::1]:80`)
+    /// are not stable identifiers and must not feed the AI analysis.
+    fn is_intranet_host(host: &str) -> bool {
+        let ip = host
+            .trim_start_matches('[')
+            .split([']', ':'])
+            .next()
+            .unwrap_or(host);
+        oaf_core::filter::is_local_ip(ip)
+    }
+
     fn candidates_path(&self) -> PathBuf {
         self.dir.join("candidates.json")
     }
@@ -568,7 +579,9 @@ impl Store {
                     id: i as u32,
                     proto: c.proto.clone(),
                     dport: c.dport,
-                    host: c.host.clone(),
+                    // Intranet IP hosts are unstable: leave them out of the prompt
+                    // so only protocol + port are analysed.
+                    host: c.host.clone().filter(|h| !Self::is_intranet_host(h)),
                     uri: c.uri_prefix.clone(),
                 })
             })

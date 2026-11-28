@@ -5,21 +5,24 @@
 //! discovery/組播, link-local noise and well-known infrastructure protocols
 //! (DHCP/DNS/NTP/discovery/...) are already "known" and are excluded.
 
-/// Loopback / link-local / unspecified / broadcast / multicast: never an app.
+/// Loopback / link-local / unspecified / broadcast / multicast / private
+/// (RFC1918 + IPv6 ULA): never a reviewable application flow.
 pub fn is_local_ip(ip: &str) -> bool {
     if let Ok(v4) = ip.parse::<std::net::Ipv4Addr>() {
         return v4.is_loopback()
             || v4.is_link_local()
             || v4.is_unspecified()
             || v4.is_broadcast()
-            || v4.is_multicast();
+            || v4.is_multicast()
+            || v4.is_private();
     }
     if let Ok(v6) = ip.parse::<std::net::Ipv6Addr>() {
         let first = v6.segments()[0];
         return v6.is_loopback()
             || v6.is_unspecified()
             || v6.is_multicast()
-            || (first & 0xffc0) == 0xfe80; // fe80::/10 link-local
+            || (first & 0xffc0) == 0xfe80 // fe80::/10 link-local
+            || (first & 0xfe00) == 0xfc00; // fc00::/7 unique-local
     }
     false
 }
@@ -64,13 +67,17 @@ mod tests {
             "0.0.0.0",
             "255.255.255.255",
             "239.255.255.250",
+            "192.168.1.1",
+            "10.1.2.3",
+            "172.16.0.1",
             "::1",
             "fe80::1",
             "ff02::c",
+            "fd00::1",
         ] {
             assert!(is_local_ip(ip), "{ip} should be local");
         }
-        for ip in ["192.168.1.1", "8.8.8.8", "2606:4700::1111"] {
+        for ip in ["8.8.8.8", "1.1.1.1", "2606:4700::1111"] {
             assert!(!is_local_ip(ip), "{ip} should not be local");
         }
     }
