@@ -74,7 +74,7 @@ impl LiveBackend {
 }
 
 impl CaptureBackend for LiveBackend {
-    fn next_frame(&mut self) -> Result<Option<Frame>> {
+    fn next_frame(&mut self) -> oaf_core::Result<Option<Frame>> {
         let mut buf = vec![0u8; 65536];
         let n = unsafe { libc::recv(self.fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
         if n < 0 {
@@ -85,7 +85,7 @@ impl CaptureBackend for LiveBackend {
             ) {
                 return Ok(None);
             }
-            return Err(err).context("recv(AF_PACKET) failed");
+            return Err(err.into());
         }
         buf.truncate(n as usize);
         Ok(Some(Frame {
@@ -175,8 +175,8 @@ pub fn run_capture(cfg: Config, db: FeatureDb) -> Result<()> {
             }
             Ok(None) => {}
             Err(e) => {
-                eprintln!("oafd: capture error: {e:#}");
-                return Err(e);
+                eprintln!("oafd: capture error: {e}");
+                return Err(e.into());
             }
         }
 
