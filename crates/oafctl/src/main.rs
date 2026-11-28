@@ -314,6 +314,8 @@ enum RecordSub {
     },
     /// Aggregate statistics over all records.
     Stats,
+    /// Per-app traffic table (recognised applications, largest first).
+    Apps,
     /// Delete all records.
     Clear,
 }
@@ -970,12 +972,47 @@ fn cmd_record(cli: &Cli, cmd: &RecordSub) -> anyhow::Result<()> {
             let stats = store.stats()?;
             print(cli, &serde_json::to_value(&stats)?);
         }
+        RecordSub::Apps => {
+            let stats = store.stats()?;
+            let mut rows = stats.by_app.clone();
+            rows.sort_by_key(|r| std::cmp::Reverse(r.bytes));
+            println!(
+                "{:<26} {:>8} {:>9} {:>12} {:>10}",
+                "app", "appid", "flows", "traffic", "blocked"
+            );
+            for r in &rows {
+                println!(
+                    "{:<26} {:>8} {:>9} {:>12} {:>10}",
+                    r.app_name,
+                    r.appid,
+                    r.flows,
+                    human_bytes(r.bytes),
+                    r.blocked_flows
+                );
+            }
+            println!(
+                "total: {} flows, {}",
+                stats.total_flows,
+                human_bytes(stats.total_bytes)
+            );
+        }
         RecordSub::Clear => {
             store.clear()?;
             println!("cleared records");
         }
     }
     Ok(())
+}
+
+fn human_bytes(n: u64) -> String {
+    const U: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = n as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < U.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    format!("{v:.1}{}", U[i])
 }
 
 fn cmd_status(cli: &Cli) -> anyhow::Result<()> {
