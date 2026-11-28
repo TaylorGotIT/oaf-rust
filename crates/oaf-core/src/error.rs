@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: MIT
 //! Crate-wide error type.
 
 use thiserror::Error;
@@ -32,4 +32,7 @@ pub enum OafError {
 
     #[error("invalid input: {0}")]
     Invalid(String),
+
+    #[error("network error: {0}")]
+    Net(String),
 }

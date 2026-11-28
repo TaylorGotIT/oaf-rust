@@ -1372,67 +1372,31 @@ fn analyze_pcap(
 /// Note: HTTPS is intentionally not implemented here to keep the dependency
 /// surface small; use `oafctl feature import <file>` after downloading a
 /// database out-of-band when HTTPS is required.
+fn tls_opts() -> oaf_core::client::TlsOptions {
+    oaf_core::client::TlsOptions {
+        insecure: INSECURE_TLS.load(std::sync::atomic::Ordering::Relaxed),
+        ca_file: CA_FILE.get().and_then(|p| p.clone()).map(PathBuf::from),
+    }
+}
+
 fn http_request(method: &str, url: &str, body: &[u8]) -> anyhow::Result<Vec<u8>> {
     http_request_h(method, url, body, &[])
 }
 
-/// HTTP request with optional extra headers; dispatches HTTPS to the TLS path.
+/// HTTP request with optional extra headers (shared client in `oaf-core`).
 fn http_request_h(
     method: &str,
     url: &str,
     body: &[u8],
     headers: &[(&str, &str)],
 ) -> anyhow::Result<Vec<u8>> {
-    if url.starts_with("https://") {
-        return https_request_h(method, url, body, headers);
-    }
-    use std::io::{BufRead, BufReader, Read, Write};
-    use std::net::TcpStream;
-    use std::time::Duration;
-
-    let (host, path) = if let Some(rest) = url.strip_prefix("http://") {
-        let (h, p) = rest.split_once('/').unwrap_or((rest, ""));
-        (h.to_string(), format!("/{}", p))
-    } else {
-        anyhow::bail!("only http:// or https:// URLs are supported by the built-in client");
-    };
-
-    let host_port = if host.contains(':') {
-        host.clone()
-    } else {
-        format!("{host}:80")
-    };
-
-    let mut stream = TcpStream::connect(&host_port)?;
-    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-    let mut head = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Length: {}\r\nConnection: close\r\nUser-Agent: oafctl/0.1\r\n",
-        body.len()
-    );
-    for (k, v) in headers {
-        head.push_str(&format!("{k}: {v}\r\n"));
-    }
-    head.push_str("\r\n");
-    write!(stream, "{}", head)?;
-    stream.write_all(body)?;
-
-    let mut reader = BufReader::new(stream);
-    let mut status = String::new();
-    reader.read_line(&mut status)?;
-    if !status.contains("200") && !status.contains("201") {
-        anyhow::bail!("HTTP request failed: {}", status.trim());
-    }
-    loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 || line == "\r\n" || line == "\n" {
-            break;
-        }
-    }
-    let mut out = Vec::new();
-    reader.read_to_end(&mut out)?;
-    Ok(out)
+    Ok(oaf_core::client::request(
+        &tls_opts(),
+        method,
+        url,
+        body,
+        headers,
+    )?)
 }
 
 fn download(url: &str) -> anyhow::Result<Vec<u8>> {
@@ -1441,147 +1405,4 @@ fn download(url: &str) -> anyhow::Result<Vec<u8>> {
 
 fn http_post(url: &str, body: &[u8]) -> anyhow::Result<Vec<u8>> {
     http_request("POST", url, body)
-}
-
-/// Certificate verifier that accepts everything (for `--insecure`).
-#[cfg(feature = "tls")]
-#[derive(Debug)]
-struct NoVerifier;
-
-#[cfg(feature = "tls")]
-impl rustls::client::danger::ServerCertVerifier for NoVerifier {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &rustls::pki_types::CertificateDer<'_>,
-        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
-        _server_name: &rustls::pki_types::ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        use rustls::SignatureScheme::*;
-        vec![
-            RSA_PKCS1_SHA256,
-            RSA_PKCS1_SHA384,
-            RSA_PKCS1_SHA512,
-            ECDSA_NISTP256_SHA256,
-            ECDSA_NISTP384_SHA384,
-            ED25519,
-            RSA_PSS_SHA256,
-            RSA_PSS_SHA384,
-            RSA_PSS_SHA512,
-        ]
-    }
-}
-
-/// HTTPS (TLS) request via `rustls` + `webpki-roots` (public-CA verification).
-#[cfg(feature = "tls")]
-fn https_request_h(
-    method: &str,
-    url: &str,
-    body: &[u8],
-    headers: &[(&str, &str)],
-) -> anyhow::Result<Vec<u8>> {
-    use std::io::{BufRead, BufReader, Read, Write};
-    use std::net::TcpStream;
-    use std::sync::Arc;
-    use std::time::Duration;
-
-    let rest = url.strip_prefix("https://").unwrap();
-    let (host_port, path) = rest.split_once('/').unwrap_or((rest, ""));
-    let (host, port) = match host_port.rsplit_once(':') {
-        Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(443)),
-        None => (host_port.to_string(), 443),
-    };
-    let path = format!("/{path}");
-
-    let server_name = rustls::pki_types::ServerName::try_from(host.clone())
-        .map_err(|_| anyhow::anyhow!("invalid TLS server name: {host}"))?;
-    let config = if INSECURE_TLS.load(std::sync::atomic::Ordering::Relaxed) {
-        rustls::ClientConfig::builder()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(NoVerifier))
-            .with_no_client_auth()
-    } else if let Some(ca_path) = CA_FILE.get().and_then(|p| p.as_deref()) {
-        let pem = std::fs::read(ca_path)?;
-        let mut roots = rustls::RootCertStore::empty();
-        for cert in rustls_pemfile::certs(&mut std::io::Cursor::new(pem)) {
-            roots.add(cert?)?;
-        }
-        rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth()
-    } else {
-        let roots = rustls::RootCertStore {
-            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-        };
-        rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth()
-    };
-    let conn = rustls::ClientConnection::new(Arc::new(config), server_name)?;
-    let sock = TcpStream::connect((host.as_str(), port))?;
-    sock.set_read_timeout(Some(Duration::from_secs(30)))?;
-    let _ = sock.set_write_timeout(Some(Duration::from_secs(30)));
-    let mut tls = rustls::StreamOwned::new(conn, sock);
-
-    let mut head = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Length: {}\r\nConnection: close\r\nUser-Agent: oafctl/0.1\r\n",
-        body.len()
-    );
-    for (k, v) in headers {
-        head.push_str(&format!("{k}: {v}\r\n"));
-    }
-    head.push_str("\r\n");
-    write!(tls, "{}", head)?;
-    tls.write_all(body)?;
-    tls.flush()?;
-
-    let mut reader = BufReader::new(tls);
-    let mut status = String::new();
-    reader.read_line(&mut status)?;
-    if !status.contains("200") && !status.contains("201") {
-        anyhow::bail!("HTTP request failed: {}", status.trim());
-    }
-    loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 || line == "\r\n" || line == "\n" {
-            break;
-        }
-    }
-    let mut out = Vec::new();
-    reader.read_to_end(&mut out)?;
-    Ok(out)
-}
-
-#[cfg(not(feature = "tls"))]
-fn https_request_h(
-    _method: &str,
-    _url: &str,
-    _body: &[u8],
-    _headers: &[(&str, &str)],
-) -> anyhow::Result<Vec<u8>> {
-    anyhow::bail!("HTTPS is unavailable in this build (enable the `tls` cargo feature)")
 }

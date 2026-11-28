@@ -78,6 +78,7 @@ oafctl -c /etc/oaf/config.toml report --pcap capture.pcap --server http://<serve
 GET  /v1/candidates   查看聚合候选（含建议签名）
 POST /v1/approve      审核：候选 → 签名  {"id","appid","class_id","name","feature"}
 POST /v1/annotate     回填 AI 建议  {"id","app","class","feature","confidence"}
+POST /v1/analyze      服务端批量调 LLM 回填 ai_*（需 OAFSRV_AI_KEY）
 POST /v1/publish      发布：加密 + manifest + sha256
 GET  /v1/manifest     当前 manifest（version / sha256 / url）
 GET  /v1/feature.bin  加密库产物
@@ -118,6 +119,8 @@ oafctl ai suggest --server http://<server>:8700 \
 ```
 
 `--annotate` 调 `POST /v1/annotate` 把建议写入候选（`ai_app/ai_class/ai_feature/ai_confidence`），`--approve` 对置信度达标的建议直接 `POST /v1/approve` 入库。
+
+**服务端全自动**（服务端自己调 LLM，无需 CLI）：启动 `oafsrv` 时设置 `OAFSRV_AI_KEY`（可选 `OAFSRV_AI_ENDPOINT`/`OAFSRV_AI_MODEL`/`OAFSRV_AI_CA`/`OAFSRV_AI_INSECURE`），然后 `POST /v1/analyze` 让服务端对未分析候选批量调 LLM 并回填 `ai_*`。
 
 ## OpenWrt / ImmortalWrt 安装
 

@@ -14,6 +14,7 @@
 //!   bind-addr    default "127.0.0.1:8700"
 //!   sign-key-hex optional 64-char HMAC key for signing manifests
 
+mod ai;
 mod http;
 mod store;
 
@@ -42,7 +43,8 @@ fn main() -> Result<()> {
         None => None,
     };
 
-    let store = Arc::new(Mutex::new(Store::new(data_dir, sign_key)));
+    let ai = ai::AiConfig::from_env();
+    let store = Arc::new(Mutex::new(Store::new(data_dir, sign_key, ai)));
     store.lock().unwrap().init()?;
 
     http::serve(&addr, move |req| route(&store, req))?;
@@ -56,6 +58,7 @@ fn route(store: &Mutex<Store>, req: http::Request) -> http::Response {
         ("GET", "/v1/candidates") => candidates(&store),
         ("POST", "/v1/approve") => approve(&store, &req.body),
         ("POST", "/v1/annotate") => annotate(&store, &req.body),
+        ("POST", "/v1/analyze") => analyze(&store),
         ("POST", "/v1/publish") => publish(&store),
         ("GET", "/v1/manifest") => manifest(&store),
         ("GET", "/v1/feature.bin") => feature_bin(&store),
@@ -97,6 +100,13 @@ fn annotate(store: &Store, body: &[u8]) -> http::Response {
             Err(e) => err(400, &format!("{e}")),
         },
         Err(e) => err(400, &format!("bad annotate request: {e}")),
+    }
+}
+
+fn analyze(store: &Store) -> http::Response {
+    match store.analyze() {
+        Ok(n) => ok(json!({ "ok": true, "analyzed": n })),
+        Err(e) => err(500, &format!("{e}")),
     }
 }
 

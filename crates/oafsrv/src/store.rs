@@ -17,6 +17,8 @@ use oaf_core::feature::format::parse_feature_text;
 use oaf_core::hash::{hex, hmac_sha256, sha256};
 use oaf_core::report::Report;
 
+use crate::ai::AiConfig;
+
 /// One aggregated, deduplicated unidentified-flow candidate.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Candidate {
@@ -43,6 +45,8 @@ pub struct Candidate {
     pub ai_feature: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai_confidence: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_reason: Option<String>,
 }
 
 /// The published bundle manifest (downloaded by terminals).
@@ -81,13 +85,15 @@ pub struct AnnotateReq {
 pub struct Store {
     dir: PathBuf,
     sign_key: Option<[u8; 32]>,
+    ai: Option<AiConfig>,
 }
 
 impl Store {
-    pub fn new(dir: impl Into<PathBuf>, sign_key: Option<[u8; 32]>) -> Self {
+    pub fn new(dir: impl Into<PathBuf>, sign_key: Option<[u8; 32]>, ai: Option<AiConfig>) -> Self {
         Store {
             dir: dir.into(),
             sign_key,
+            ai,
         }
     }
 
@@ -191,6 +197,7 @@ impl Store {
                 ai_class: None,
                 ai_feature: None,
                 ai_confidence: None,
+                ai_reason: None,
             });
             entry.count += flow.count;
             entry.bytes += flow.bytes;
@@ -239,6 +246,39 @@ impl Store {
         cand.ai_confidence = Some(req.confidence);
         self.save_candidates(&map)?;
         Ok(())
+    }
+
+    /// Run the configured LLM over candidates that have no AI suggestion yet.
+    pub fn analyze(&self) -> Result<usize> {
+        let ai = self
+            .ai
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("AI is not configured (set OAFSRV_AI_KEY)"))?;
+        let mut map = self.load_candidates()?;
+        let mut n = 0;
+        for c in map.values_mut() {
+            if c.ai_app.is_some() {
+                continue;
+            }
+            if let Ok(sug) = ai.analyze(
+                &c.proto,
+                c.dport,
+                c.host.as_deref(),
+                c.uri_prefix.as_deref(),
+                c.payload_fingerprint.as_deref(),
+            ) {
+                c.ai_app = Some(sug.app);
+                c.ai_class = Some(sug.class);
+                c.ai_feature = Some(sug.feature);
+                c.ai_confidence = Some(sug.confidence);
+                c.ai_reason = Some(sug.reason);
+                n += 1;
+            }
+        }
+        if n > 0 {
+            self.save_candidates(&map)?;
+        }
+        Ok(n)
     }
 
     /// Merge the approved signatures into the base DB, encrypt, and publish.
