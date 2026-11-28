@@ -186,7 +186,6 @@ function sortBy(key) {
 }
 
 async function load() {
-  setMsg('');
   reviewRows = await (await fetch('/v1/candidates')).json();
   renderReview();
 }
@@ -307,7 +306,12 @@ async function analyze() {
   setMsg('AI 分析中…');
   const r = await fetch('/v1/analyze', { method: 'POST' });
   const j = await r.json();
-  setMsg(j.ok ? '✓ AI 分析完成，新增 ' + j.analyzed + ' 条建议' : '✗ 失败: ' + JSON.stringify(j));
+  if (j.ok) {
+    setMsg('✓ AI 分析完成，新增 ' + j.analyzed + ' 条建议');
+  } else {
+    const e = j.error || JSON.stringify(j);
+    setMsg('✗ AI 分析失败：' + e + (e.includes('OAFSRV_AI_KEY') ? '（服务端未配置 AI）' : ''));
+  }
   load();
 }
 
