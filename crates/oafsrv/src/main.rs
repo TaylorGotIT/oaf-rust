@@ -9,16 +9,17 @@
 //!   GET  /v1/manifest     serve the current manifest
 //!   GET  /v1/feature.bin  serve the encrypted bundle
 //!
-//! Usage: oafsrv [data-dir] [bind-addr]
-//!   data-dir  default "oafsrv-data"
-//!   bind-addr default "127.0.0.1:8700"
+//! Usage: oafsrv [data-dir] [bind-addr] [sign-key-hex]
+//!   data-dir     default "oafsrv-data"
+//!   bind-addr    default "127.0.0.1:8700"
+//!   sign-key-hex optional 64-char HMAC key for signing manifests
 
 mod http;
 mod store;
 
 use std::sync::{Arc, Mutex};
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use serde_json::{json, Value};
 
 use store::{ApproveReq, Store};
@@ -33,8 +34,15 @@ fn main() -> Result<()> {
         .get(2)
         .cloned()
         .unwrap_or_else(|| "127.0.0.1:8700".to_string());
+    let sign_key = match args.get(3) {
+        Some(s) => match oaf_core::hash::parse_hex_32(s) {
+            Some(k) => Some(k),
+            None => bail!("invalid sign key: must be exactly 64 hex chars"),
+        },
+        None => None,
+    };
 
-    let store = Arc::new(Mutex::new(Store::new(data_dir)));
+    let store = Arc::new(Mutex::new(Store::new(data_dir, sign_key)));
     store.lock().unwrap().init()?;
 
     http::serve(&addr, move |req| route(&store, req))?;

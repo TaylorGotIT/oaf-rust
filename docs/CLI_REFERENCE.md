@@ -32,7 +32,7 @@
 | `feature import <file>` | 导入明文库到活动 feature.bin（自动加密+备份） |
 | `feature export [--out F]` | 导出活动库为明文 |
 | `feature update --url URL` | 下载、校验、原子应用（仅 http://） |
-| `feature sync --server URL` | 从签名服务器拉 manifest + 校验 sha256 + 解密 + 原子应用 |
+| `feature sync --server URL` | 从签名服务器拉 manifest → 验签(HMAC) → 校验 sha256 → 解密 → 原子应用 |
 | `feature custom list` | 列出自定义签名 |
 | `feature custom add <class_id> <name> <FEATURE>...` | 添加自定义应用（自动分配 appid） |
 | `feature custom remove <appid>` | 删除自定义应用 |

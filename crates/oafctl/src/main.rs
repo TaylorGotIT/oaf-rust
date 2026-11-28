@@ -614,10 +614,30 @@ fn cmd_feature(cli: &Cli, cmd: &FeatureSub) -> anyhow::Result<()> {
             let base = server.trim_end_matches('/');
             let manifest_bytes = download(&format!("{base}/v1/manifest"))?;
             let m: serde_json::Value = serde_json::from_slice(&manifest_bytes)?;
+            let version = m["version"].as_str().unwrap_or("").to_string();
             let expected_sha = m["sha256"].as_str().unwrap_or("").to_string();
+            let signature = m["signature"].as_str().map(str::to_string);
             let url_path = m["url"].as_str().unwrap_or("/v1/feature.bin").to_string();
 
             let bin = download(&format!("{base}{url_path}"))?;
+
+            // Verify the HMAC signature when the server signed the manifest.
+            if let Some(sig) = &signature {
+                let cfg = load_config(cli)?;
+                let key = oaf_core::hash::parse_hex_32(&cfg.global.sign_key).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "manifest is signed but no sign_key is configured \
+                         (set global.sign_key to the 64-char hex key)"
+                    )
+                })?;
+                let msg = format!("{version}:{expected_sha}");
+                let expect =
+                    oaf_core::hash::hex(&oaf_core::hash::hmac_sha256(&key, msg.as_bytes()));
+                if expect != *sig {
+                    anyhow::bail!("signature verification failed");
+                }
+            }
+
             if !expected_sha.is_empty() {
                 let actual = oaf_core::hash::hex(&oaf_core::hash::sha256(&bin));
                 if actual != expected_sha {

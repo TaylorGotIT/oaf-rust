@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use oaf_core::feature::crypto::encrypt_feature_file;
 use oaf_core::feature::db::FeatureDb;
 use oaf_core::feature::format::parse_feature_text;
-use oaf_core::hash::{hex, sha256};
+use oaf_core::hash::{hex, hmac_sha256, sha256};
 use oaf_core::report::Report;
 
 /// One aggregated, deduplicated unidentified-flow candidate.
@@ -45,6 +45,9 @@ pub struct Manifest {
     pub sha256: String,
     pub url: String,
     pub published_at: u64,
+    /// HMAC-SHA256 over `version:sha256`, hex, when a signing key is configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
 }
 
 /// Approval request body: turn a candidate into a concrete signature.
@@ -59,11 +62,15 @@ pub struct ApproveReq {
 
 pub struct Store {
     dir: PathBuf,
+    sign_key: Option<[u8; 32]>,
 }
 
 impl Store {
-    pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Store { dir: dir.into() }
+    pub fn new(dir: impl Into<PathBuf>, sign_key: Option<[u8; 32]>) -> Self {
+        Store {
+            dir: dir.into(),
+            sign_key,
+        }
     }
 
     pub fn init(&self) -> Result<()> {
@@ -228,13 +235,18 @@ impl Store {
         fs::write(self.dir.join("feature.bin"), &bin)?;
 
         let sha = hex(&sha256(&bin));
-        let manifest = Manifest {
+        let mut manifest = Manifest {
             version: db.version.clone(),
             app_count: db.app_count(),
             sha256: sha.clone(),
             url: "/v1/feature.bin".into(),
             published_at: Self::now(),
+            signature: None,
         };
+        if let Some(key) = &self.sign_key {
+            let msg = format!("{}:{}", manifest.version, manifest.sha256);
+            manifest.signature = Some(hex(&hmac_sha256(key, msg.as_bytes())));
+        }
         fs::write(
             self.dir.join("manifest.json"),
             serde_json::to_string_pretty(&manifest)?,

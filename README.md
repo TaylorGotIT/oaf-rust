@@ -64,8 +64,8 @@ oafctl -c /etc/oaf/config.toml report --pcap capture.pcap --out report.json
 `oafsrv` 是纯 Rust 的签名维护服务（标准库实现，无异步运行时），实现「终端回流 → 审核 → 统一下发」闭环：
 
 ```bash
-# 启动服务器（数据目录 + 监听地址）
-oafsrv ./oafsrv-data 0.0.0.0:8700
+# 启动服务器（数据目录 + 监听地址 + 可选签名密钥[64位hex]）
+oafsrv ./oafsrv-data 0.0.0.0:8700 <sign-key-hex>
 
 # 终端上报未识别流
 oafctl -c /etc/oaf/config.toml report --pcap capture.pcap --server http://<server>:8700
@@ -77,11 +77,13 @@ POST /v1/publish      发布：加密 + manifest + sha256
 GET  /v1/manifest     当前 manifest（version / sha256 / url）
 GET  /v1/feature.bin  加密库产物
 
-# 终端同步最新库（校验 sha256 → 解密校验 → 原子应用）
+# 终端同步最新库（验签 → 校验 sha256 → 解密校验 → 原子应用）
 oafctl -c /etc/oaf/config.toml feature sync --server http://<server>:8700
 ```
 
 存储为纯 JSON 文件（`reports.jsonl`、`candidates.json`、`pending.txt`、`base.txt`、`manifest.json`）。
+
+签名：服务端第三参数传 64 位 hex 密钥后，manifest 带 HMAC-SHA256 签名；终端 `config set global.sign_key <同密钥>` 后 `feature sync` 会验签。
 
 ## OpenWrt / ImmortalWrt 安装
 

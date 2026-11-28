@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: MIT
 //! Versioned single-file configuration (TOML). Replaces OpenWrt UCI files.
 
 use std::fs;
@@ -20,6 +20,8 @@ pub struct GlobalConfig {
     pub interfaces: Vec<String>,
     /// Send TCP RST when dropping an established flow.
     pub tcp_rst: bool,
+    /// Shared HMAC key (64 hex chars) for verifying signed feature bundles.
+    pub sign_key: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -56,6 +58,7 @@ impl Default for GlobalConfig {
         GlobalConfig {
             interfaces: Vec::new(),
             tcp_rst: true,
+            sign_key: String::new(),
         }
     }
 }

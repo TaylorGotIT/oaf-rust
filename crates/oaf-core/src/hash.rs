@@ -108,6 +108,41 @@ pub fn hex(bytes: &[u8]) -> String {
     s
 }
 
+/// HMAC-SHA256 (RFC 2104), built on [`sha256`].
+pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let mut k = [0u8; 64];
+    if key.len() > 64 {
+        k[..32].copy_from_slice(&sha256(key));
+    } else {
+        k[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k[i];
+        opad[i] ^= k[i];
+    }
+    let mut inner = ipad.to_vec();
+    inner.extend_from_slice(msg);
+    let inner_hash = sha256(&inner);
+    let mut outer = opad.to_vec();
+    outer.extend_from_slice(&inner_hash);
+    sha256(&outer)
+}
+
+/// Parse a 64-character (32-byte) lower/upper-case hex string.
+pub fn parse_hex_32(s: &str) -> Option<[u8; 32]> {
+    let s = s.trim();
+    if s.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,5 +163,25 @@ mod tests {
             )),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
+    }
+
+    #[test]
+    fn hmac_sha256_known_vector() {
+        // RFC 4231 test case 1.
+        let key = b"\x0b".repeat(20);
+        let digest = hmac_sha256(&key, b"Hi There");
+        assert_eq!(
+            hex(&digest),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+    }
+
+    #[test]
+    fn parse_hex_32_round_trip() {
+        let bytes = [0xabu8; 32];
+        let s = hex(&bytes);
+        assert_eq!(parse_hex_32(&s), Some(bytes));
+        assert_eq!(parse_hex_32("xyz"), None);
+        assert_eq!(parse_hex_32("00"), None);
     }
 }
