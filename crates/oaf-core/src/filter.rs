@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: MIT
+//! Shared "is this flow worth reviewing?" filters.
+//!
+//! Review candidates should be real internet application flows. LAN
+//! discovery/組播, link-local noise and well-known infrastructure protocols
+//! (DHCP/DNS/NTP/discovery/...) are already "known" and are excluded.
+
+/// Loopback / link-local / unspecified / broadcast / multicast: never an app.
+pub fn is_local_ip(ip: &str) -> bool {
+    if let Ok(v4) = ip.parse::<std::net::Ipv4Addr>() {
+        return v4.is_loopback()
+            || v4.is_link_local()
+            || v4.is_unspecified()
+            || v4.is_broadcast()
+            || v4.is_multicast();
+    }
+    if let Ok(v6) = ip.parse::<std::net::Ipv6Addr>() {
+        let first = v6.segments()[0];
+        return v6.is_loopback()
+            || v6.is_unspecified()
+            || v6.is_multicast()
+            || (first & 0xffc0) == 0xfe80; // fe80::/10 link-local
+    }
+    false
+}
+
+/// Well-known infrastructure ports that are not "apps" to review.
+pub fn is_infra_port(dport: u16) -> bool {
+    matches!(
+        dport,
+        // DNS / DHCP / DHCPv6
+        53 | 67 | 68 | 546 | 547
+        // NTP
+        | 123
+        // NetBIOS name/datagram/session
+        | 137 | 138 | 139
+        // SNMP
+        | 161 | 162
+        // Kerberos / LDAP (AD)
+        | 88 | 389 | 636
+        // BGP (routing)
+        | 179
+        // IPsec IKE / NAT-T
+        | 500 | 4500
+        // SSDP / WS-Discovery / mDNS / LLMNR / NAT-PMP / PCP
+        | 1900 | 3702 | 5350 | 5351 | 5353 | 5355
+    )
+}
+
+/// Client-side ephemeral port range (Linux 32768-60999, IANA up to 65535).
+pub fn is_ephemeral(dport: u16) -> bool {
+    dport >= 32768
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_and_multicast_ips() {
+        for ip in [
+            "127.0.0.1",
+            "169.254.1.1",
+            "0.0.0.0",
+            "255.255.255.255",
+            "239.255.255.250",
+            "::1",
+            "fe80::1",
+            "ff02::c",
+        ] {
+            assert!(is_local_ip(ip), "{ip} should be local");
+        }
+        for ip in ["192.168.1.1", "8.8.8.8", "2606:4700::1111"] {
+            assert!(!is_local_ip(ip), "{ip} should not be local");
+        }
+    }
+
+    #[test]
+    fn infra_ports() {
+        for p in [53, 67, 68, 123, 137, 161, 1900, 3702, 5353, 5355, 547] {
+            assert!(is_infra_port(p), "{p} should be infra");
+        }
+        for p in [80, 443, 22, 5060, 8080] {
+            assert!(!is_infra_port(p), "{p} should not be infra");
+        }
+    }
+}

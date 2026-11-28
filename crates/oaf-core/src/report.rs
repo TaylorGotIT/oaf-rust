@@ -97,8 +97,12 @@ pub fn extract_unknown_bytes(bytes: &[u8], db: &FeatureDb) -> Result<Vec<Unknown
         let Some(pkt) = reader.parse_frame(rec.frame)? else {
             continue;
         };
-        // DNS is infrastructure, not application traffic — don't report it.
-        if pkt.dst_port == 53 || pkt.src_port == 53 {
+        // Skip DNS and other infrastructure / LAN-discovery / multicast
+        // traffic: these are not application review candidates.
+        if pkt.src_port == 53
+            || crate::filter::is_local_ip(&pkt.dst_ip)
+            || crate::filter::is_infra_port(pkt.dst_port)
+        {
             continue;
         }
         // The reassembled SNI (or single-packet host) is authoritative; learn
@@ -110,6 +114,10 @@ pub fn extract_unknown_bytes(bytes: &[u8], db: &FeatureDb) -> Result<Vec<Unknown
         let host = sni
             .or_else(|| ipmap.lookup(&pkt.dst_ip, rec.ts_sec).map(str::to_string))
             .or_else(|| dns.lookup(&pkt.dst_ip, rec.ts_sec).map(|s| s.to_string()));
+        // A host-less flow on an ephemeral port is the inbound response side.
+        if host.is_none() && crate::filter::is_ephemeral(pkt.dst_port) {
+            continue;
+        }
 
         let ctx = MatchContext {
             protocol: pkt.protocol,

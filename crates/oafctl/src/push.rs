@@ -8,6 +8,7 @@ use anyhow::{Context, Result};
 use oaf_core::client::{self, TlsOptions};
 use oaf_core::config::Config;
 use oaf_core::feature::db::FeatureDb;
+use oaf_core::filter::{is_ephemeral, is_infra_port, is_local_ip};
 use oaf_core::report::{build_report, Report, UnknownFlow};
 
 /// Aggregates unidentified flows into a reportable form.
@@ -87,32 +88,6 @@ impl UnknownCollector {
             .collect();
         Some(build_report(db, flows))
     }
-}
-
-/// Loopback / link-local / unspecified / broadcast: never an app.
-fn is_local_ip(ip: &str) -> bool {
-    if let Ok(v4) = ip.parse::<std::net::Ipv4Addr>() {
-        return v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() || v4.is_broadcast();
-    }
-    if let Ok(v6) = ip.parse::<std::net::Ipv6Addr>() {
-        let first = v6.segments()[0];
-        return v6.is_loopback() || v6.is_unspecified() || (first & 0xffc0) == 0xfe80;
-    }
-    false
-}
-
-/// Client-side ephemeral port range (Linux default 32768-60999, widened to
-/// the IANA 49152-65535 upper bound).
-fn is_ephemeral(dport: u16) -> bool {
-    dport >= 32768
-}
-
-/// Well-known infrastructure ports that are not "apps" to review.
-fn is_infra_port(dport: u16) -> bool {
-    matches!(
-        dport,
-        53 | 67 | 68 | 123 | 137 | 138 | 139 | 161 | 162 | 546 | 547 | 1900 | 5353 | 5355
-    )
 }
 
 /// POST a report to `{server.url}/v1/report` (no-op when no server is set).

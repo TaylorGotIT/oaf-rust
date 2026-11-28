@@ -12,6 +12,7 @@ pub mod config;
 pub mod dns;
 pub mod error;
 pub mod feature;
+pub mod filter;
 pub mod frag;
 pub mod hash;
 pub mod ipmap;
