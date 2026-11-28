@@ -404,6 +404,13 @@ impl Store {
         Ok(v)
     }
 
+    /// Deterministic appid for a brand-new app: stable for the same name, so
+    /// several signatures of one app share an id.
+    fn auto_appid(name: &str) -> u32 {
+        let h = sha256(name.as_bytes());
+        900_000 + (u32::from_be_bytes([h[0], h[1], h[2], h[3]]) % 100_000)
+    }
+
     /// Approve a candidate, appending one signature line to `pending.txt`
     /// and removing the candidate from the review queue.
     pub fn approve(&self, req: &ApproveReq) -> Result<()> {
@@ -416,10 +423,13 @@ impl Store {
             bail!("app name must be a single non-empty token (no spaces)");
         }
         parse_feature_text(&req.feature).context("invalid feature spec")?;
-        let line = format!(
-            "app {} {} {} {}\n",
-            req.appid, req.class_id, name, req.feature
-        );
+        // appid 0 means "assign automatically from the app name".
+        let appid = if req.appid == 0 {
+            Self::auto_appid(name)
+        } else {
+            req.appid
+        };
+        let line = format!("app {} {} {} {}\n", appid, req.class_id, name, req.feature);
         // Never append the same signature twice (e.g. re-approving a flow).
         let existing = fs::read_to_string(self.dir.join("pending.txt")).unwrap_or_default();
         if !existing.lines().any(|l| l.trim() == line.trim()) {
