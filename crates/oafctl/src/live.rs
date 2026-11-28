@@ -133,7 +133,7 @@ struct Agg {
     blocked: bool,
 }
 
-type FlowKey = (String, String, u16, String, u32);
+type FlowKey = (String, String, u16, u16, String, u32);
 
 /// Run the live capture loop forever, flushing per-flow records every 10s.
 pub fn run_capture(cfg: Config, db: FeatureDb) -> Result<()> {
@@ -203,7 +203,11 @@ pub fn run_capture(cfg: Config, db: FeatureDb) -> Result<()> {
                         });
                     let ctx = MatchContext {
                         protocol: pkt.protocol,
-                        dest_port: Some(pkt.dst_port),
+                        dest_port: Some(oaf_core::filter::service_port(
+                            &pkt.dst_ip,
+                            pkt.src_port,
+                            pkt.dst_port,
+                        )),
                         payload: &pkt.payload,
                         host: host.as_deref(),
                         uri: pkt.uri.as_deref(),
@@ -216,6 +220,7 @@ pub fn run_capture(cfg: Config, db: FeatureDb) -> Result<()> {
                     let key = (
                         pkt.src_ip.clone(),
                         pkt.dst_ip.clone(),
+                        pkt.src_port,
                         pkt.dst_port,
                         pkt.protocol.to_string(),
                         appid,
@@ -269,12 +274,13 @@ pub fn run_capture(cfg: Config, db: FeatureDb) -> Result<()> {
 }
 
 fn flush(store: &RecordStore, flows: &mut BTreeMap<FlowKey, Agg>, now: u64) {
-    for ((src_ip, dst_ip, dst_port, proto, _appid), agg) in flows.iter() {
+    for ((src_ip, dst_ip, src_port, dst_port, proto, _appid), agg) in flows.iter() {
         let rec = FlowRecord {
             timestamp: now,
             src_mac: agg.src_mac.clone(),
             src_ip: src_ip.clone(),
             dst_ip: dst_ip.clone(),
+            src_port: *src_port,
             dst_port: *dst_port,
             protocol: proto.clone(),
             appid: agg.appid,

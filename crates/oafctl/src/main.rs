@@ -1470,7 +1470,11 @@ fn classify_pcap(path: &Path, db: &FeatureDb) -> anyhow::Result<Vec<Value>> {
     while let Some(pkt) = reader.next_parsed()? {
         let ctx = MatchContext {
             protocol: pkt.protocol,
-            dest_port: Some(pkt.dst_port),
+            dest_port: Some(oaf_core::filter::service_port(
+                &pkt.dst_ip,
+                pkt.src_port,
+                pkt.dst_port,
+            )),
             payload: &pkt.payload,
             host: pkt.host.as_deref(),
             uri: pkt.uri.as_deref(),
@@ -1502,7 +1506,11 @@ fn analyze_pcap(
     while let Some(pkt) = reader.next_parsed()? {
         let ctx = MatchContext {
             protocol: pkt.protocol,
-            dest_port: Some(pkt.dst_port),
+            dest_port: Some(oaf_core::filter::service_port(
+                &pkt.dst_ip,
+                pkt.src_port,
+                pkt.dst_port,
+            )),
             payload: &pkt.payload,
             host: pkt.host.as_deref(),
             uri: pkt.uri.as_deref(),
@@ -1519,6 +1527,7 @@ fn analyze_pcap(
             src_mac: String::new(),
             src_ip: pkt.src_ip,
             dst_ip: pkt.dst_ip,
+            src_port: pkt.src_port,
             dst_port: pkt.dst_port,
             protocol: pkt.protocol.to_string(),
             appid: app.map(|a| a.appid).unwrap_or(0),

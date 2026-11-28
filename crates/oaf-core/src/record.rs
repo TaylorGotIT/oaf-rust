@@ -19,6 +19,10 @@ pub struct FlowRecord {
     pub src_mac: String,
     pub src_ip: String,
     pub dst_ip: String,
+    /// Client-side (ephemeral) port for outbound flows; for return flows this is
+    /// the server's port.
+    #[serde(default)]
+    pub src_port: u16,
     pub dst_port: u16,
     /// `"tcp"` or `"udp"`.
     pub protocol: String,
@@ -259,6 +263,7 @@ mod tests {
             src_mac: mac.to_string(),
             src_ip: "10.0.0.1".into(),
             dst_ip: "1.2.3.4".into(),
+            src_port: 50000,
             dst_port: 443,
             protocol: "tcp".into(),
             appid,

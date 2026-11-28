@@ -55,6 +55,18 @@ pub fn is_ephemeral(dport: u16) -> bool {
     dport >= 32768
 }
 
+/// The port that carries the service for this packet.
+///
+/// Outbound traffic puts the service port in `dst_port`; return traffic (whose
+/// destination is a local/private address) carries it in `src_port`.
+pub fn service_port(dst_ip: &str, src_port: u16, dst_port: u16) -> u16 {
+    if is_local_ip(dst_ip) {
+        src_port
+    } else {
+        dst_port
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

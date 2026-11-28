@@ -266,7 +266,11 @@ fn classify(cfg: &Config, db: &FeatureDb, packet: &[u8]) -> Option<(Verdict, Par
     };
     let ctx = MatchContext {
         protocol: pkt.protocol,
-        dest_port: Some(pkt.dst_port),
+        dest_port: Some(oaf_core::filter::service_port(
+            &pkt.dst_ip,
+            pkt.src_port,
+            pkt.dst_port,
+        )),
         payload: &pkt.payload,
         host: pkt.host.as_deref(),
         uri: pkt.uri.as_deref(),
@@ -282,7 +286,7 @@ struct Agg {
     blocked: bool,
 }
 
-type FlowKey = (String, String, u16, String, u32);
+type FlowKey = (String, String, u16, u16, String, u32);
 
 /// Run the NFQUEUE engine forever: verdict each packet and record flows.
 pub fn run(cfg: &Config, db: &FeatureDb, queue: u16) -> Result<()> {
@@ -342,7 +346,11 @@ pub fn run(cfg: &Config, db: &FeatureDb, queue: u16) -> Result<()> {
                 });
             let ctx = MatchContext {
                 protocol: pkt.protocol,
-                dest_port: Some(pkt.dst_port),
+                dest_port: Some(oaf_core::filter::service_port(
+                    &pkt.dst_ip,
+                    pkt.src_port,
+                    pkt.dst_port,
+                )),
                 payload: &pkt.payload,
                 host: host.as_deref(),
                 uri: pkt.uri.as_deref(),
@@ -354,6 +362,7 @@ pub fn run(cfg: &Config, db: &FeatureDb, queue: u16) -> Result<()> {
             let key = (
                 pkt.src_ip.clone(),
                 pkt.dst_ip.clone(),
+                pkt.src_port,
                 pkt.dst_port,
                 pkt.protocol.to_string(),
                 appid,
@@ -399,12 +408,13 @@ pub fn run(cfg: &Config, db: &FeatureDb, queue: u16) -> Result<()> {
 }
 
 fn flush(store: &RecordStore, flows: &mut BTreeMap<FlowKey, Agg>, now: u64) {
-    for ((src_ip, dst_ip, dst_port, proto, _appid), agg) in flows.iter() {
+    for ((src_ip, dst_ip, src_port, dst_port, proto, _appid), agg) in flows.iter() {
         let rec = FlowRecord {
             timestamp: now,
             src_mac: String::new(),
             src_ip: src_ip.clone(),
             dst_ip: dst_ip.clone(),
+            src_port: *src_port,
             dst_port: *dst_port,
             protocol: proto.clone(),
             appid: agg.appid,
