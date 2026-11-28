@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 
-use store::{AnnotateReq, AppDeleteReq, AppUpsertReq, ApproveReq, Store};
+use store::{AnnotateReq, AppDeleteReq, AppUpsertReq, ApproveReq, DeleteCandidatesReq, Store};
 
 /// Embedded single-page review console.
 const INDEX_HTML: &str = include_str!("index.html");
@@ -66,6 +66,8 @@ fn route(store: &Mutex<Store>, req: http::Request) -> http::Response {
         ("GET", "/v1/candidates") => candidates(&store),
         ("POST", "/v1/approve") => approve(&store, &req.body),
         ("POST", "/v1/annotate") => annotate(&store, &req.body),
+        ("POST", "/v1/approve-batch") => approve_batch(&store, &req.body),
+        ("POST", "/v1/candidates/delete") => delete_candidates(&store, &req.body),
         ("POST", "/v1/analyze") => analyze(&store),
         ("GET", "/v1/apps") => apps(&store),
         ("POST", "/v1/apps") => upsert_app(&store, &req.body),
@@ -138,12 +140,39 @@ fn upsert_app(store: &Store, body: &[u8]) -> http::Response {
     }
 }
 
+fn approve_batch(store: &Store, body: &[u8]) -> http::Response {
+    match serde_json::from_slice::<Vec<ApproveReq>>(body) {
+        Ok(reqs) => match store.approve_batch(&reqs) {
+            Ok((n, errors)) => ok(json!({ "ok": true, "approved": n, "errors": errors })),
+            Err(e) => err(500, &format!("{e}")),
+        },
+        Err(e) => err(400, &format!("bad approve-batch request: {e}")),
+    }
+}
+
+fn delete_candidates(store: &Store, body: &[u8]) -> http::Response {
+    match serde_json::from_slice::<DeleteCandidatesReq>(body) {
+        Ok(req) => match store.delete_candidates(&req.ids) {
+            Ok(n) => ok(json!({ "ok": true, "deleted": n })),
+            Err(e) => err(500, &format!("{e}")),
+        },
+        Err(e) => err(400, &format!("bad candidates delete request: {e}")),
+    }
+}
+
 fn delete_app(store: &Store, body: &[u8]) -> http::Response {
     match serde_json::from_slice::<AppDeleteReq>(body) {
-        Ok(req) => match store.delete_app(req.id) {
-            Ok(()) => ok(json!({ "ok": true })),
-            Err(e) => err(400, &format!("{e}")),
-        },
+        Ok(req) => {
+            let ids = match (req.ids, req.id) {
+                (Some(ids), _) => ids,
+                (None, Some(id)) => vec![id],
+                (None, None) => return err(400, "missing id or ids"),
+            };
+            match store.delete_apps(&ids) {
+                Ok(n) => ok(json!({ "ok": true, "deleted": n })),
+                Err(e) => err(500, &format!("{e}")),
+            }
+        }
         Err(e) => err(400, &format!("bad app delete request: {e}")),
     }
 }

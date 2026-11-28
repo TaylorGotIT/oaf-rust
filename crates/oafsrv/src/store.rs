@@ -103,10 +103,19 @@ pub struct AppUpsertReq {
     pub feature: String,
 }
 
-/// Delete a feature-library entry by id.
+/// Delete one or more feature-library entries.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppDeleteReq {
-    pub id: u32,
+    #[serde(default)]
+    pub id: Option<u32>,
+    #[serde(default)]
+    pub ids: Option<Vec<u32>>,
+}
+
+/// Delete one or more candidates by id.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeleteCandidatesReq {
+    pub ids: Vec<String>,
 }
 
 pub struct Store {
@@ -335,16 +344,43 @@ impl Store {
         Ok(())
     }
 
-    /// Delete an app from the base feature library.
-    pub fn delete_app(&self, id: u32) -> Result<()> {
+    /// Delete apps from the base feature library; returns how many were removed.
+    pub fn delete_apps(&self, ids: &[u32]) -> Result<usize> {
         let mut db = self.load_base_db()?;
         let before = db.apps.len();
-        db.apps.retain(|a| a.appid != id);
-        if db.apps.len() == before {
-            bail!("no such app id: {id}");
+        db.apps.retain(|a| !ids.contains(&a.appid));
+        let removed = before - db.apps.len();
+        if removed > 0 {
+            self.save_base_db(&db)?;
         }
-        self.save_base_db(&db)?;
-        Ok(())
+        Ok(removed)
+    }
+
+    /// Delete candidates by id; returns how many were removed.
+    pub fn delete_candidates(&self, ids: &[String]) -> Result<usize> {
+        let mut map = self.load_candidates()?;
+        let before = map.len();
+        for id in ids {
+            map.remove(id);
+        }
+        let removed = before - map.len();
+        if removed > 0 {
+            self.save_candidates(&map)?;
+        }
+        Ok(removed)
+    }
+
+    /// Approve several candidates at once; returns (approved, errors).
+    pub fn approve_batch(&self, reqs: &[ApproveReq]) -> Result<(usize, Vec<String>)> {
+        let mut n = 0;
+        let mut errors = Vec::new();
+        for req in reqs {
+            match self.approve(req) {
+                Ok(()) => n += 1,
+                Err(e) => errors.push(format!("{}: {e}", req.id)),
+            }
+        }
+        Ok((n, errors))
     }
 
     fn load_base_db(&self) -> Result<FeatureDb> {
