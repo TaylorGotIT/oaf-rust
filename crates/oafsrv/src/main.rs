@@ -69,6 +69,9 @@ fn route(store: &Mutex<Store>, req: http::Request) -> http::Response {
         ("POST", "/v1/approve-batch") => approve_batch(&store, &req.body),
         ("POST", "/v1/candidates/delete") => delete_candidates(&store, &req.body),
         ("POST", "/v1/analyze") => analyze(&store),
+        ("GET", "/v1/icons") => icons_get(&store),
+        ("POST", "/v1/icons") => icons_set(&store, &req.body),
+        ("POST", "/v1/icons/delete") => icons_delete(&store, &req.body),
         ("GET", "/v1/apps") => apps(&store),
         ("POST", "/v1/apps") => upsert_app(&store, &req.body),
         ("POST", "/v1/apps/delete") => delete_app(&store, &req.body),
@@ -120,6 +123,41 @@ fn annotate(store: &Store, body: &[u8]) -> http::Response {
 fn analyze(store: &Store) -> http::Response {
     match store.analyze() {
         Ok(n) => ok(json!({ "ok": true, "analyzed": n })),
+        Err(e) => err(500, &format!("{e}")),
+    }
+}
+
+fn icons_get(store: &Store) -> http::Response {
+    ok(json!(store.icons()))
+}
+
+fn icons_set(store: &Store, body: &[u8]) -> http::Response {
+    let v: serde_json::Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => return err(400, &format!("bad json: {e}")),
+    };
+    let name = v["name"].as_str().unwrap_or("").trim();
+    let svg = v["svg"].as_str().unwrap_or("").trim();
+    if name.is_empty() || !svg.starts_with("<svg") {
+        return err(400, "name and an <svg> payload are required");
+    }
+    match store.set_icon(name, svg) {
+        Ok(()) => ok(json!({ "ok": true })),
+        Err(e) => err(500, &format!("{e}")),
+    }
+}
+
+fn icons_delete(store: &Store, body: &[u8]) -> http::Response {
+    let v: serde_json::Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => return err(400, &format!("bad json: {e}")),
+    };
+    let name = v["name"].as_str().unwrap_or("").trim();
+    if name.is_empty() {
+        return err(400, "name is required");
+    }
+    match store.delete_icon(name) {
+        Ok(()) => ok(json!({ "ok": true })),
         Err(e) => err(500, &format!("{e}")),
     }
 }

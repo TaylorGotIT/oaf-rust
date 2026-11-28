@@ -204,6 +204,52 @@ impl Store {
         Ok(())
     }
 
+    /// Icons: build-time generated set (`icons.json`) overlaid with the manual
+    /// overrides stored in the data dir (manual wins).
+    pub fn icons(&self) -> BTreeMap<String, String> {
+        let mut map: BTreeMap<String, String> =
+            serde_json::from_str(include_str!("icons.json")).unwrap_or_default();
+        if let Ok(text) = fs::read_to_string(self.icons_override_path()) {
+            if let Ok(over) = serde_json::from_str::<BTreeMap<String, String>>(&text) {
+                map.extend(over);
+            }
+        }
+        map
+    }
+
+    /// Add or replace the manual icon for one app.
+    pub fn set_icon(&self, name: &str, svg: &str) -> Result<()> {
+        let mut map = self.load_icon_overrides();
+        map.insert(name.to_string(), svg.to_string());
+        fs::write(
+            self.icons_override_path(),
+            serde_json::to_string_pretty(&map)?,
+        )?;
+        Ok(())
+    }
+
+    /// Remove a manual icon (falls back to the generated one, then the avatar).
+    pub fn delete_icon(&self, name: &str) -> Result<()> {
+        let mut map = self.load_icon_overrides();
+        map.remove(name);
+        fs::write(
+            self.icons_override_path(),
+            serde_json::to_string_pretty(&map)?,
+        )?;
+        Ok(())
+    }
+
+    fn icons_override_path(&self) -> std::path::PathBuf {
+        self.dir.join("icon_overrides.json")
+    }
+
+    fn load_icon_overrides(&self) -> BTreeMap<String, String> {
+        fs::read_to_string(self.icons_override_path())
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default()
+    }
+
     /// Append a report and merge its flows into the candidate set.
     pub fn ingest(&self, report: &Report) -> Result<usize> {
         let mut f = OpenOptions::new()
