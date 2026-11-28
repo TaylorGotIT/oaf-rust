@@ -61,15 +61,7 @@ fn main() -> Result<()> {
 fn route(store: &Mutex<Store>, req: http::Request) -> http::Response {
     let store = store.lock().unwrap();
     match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/") => {
-            // Polling interval for the review queue (seconds; 0 disables it).
-            let secs = std::env::var("OAFSRV_POLL_SECS")
-                .ok()
-                .and_then(|v| v.trim().parse::<u64>().ok())
-                .unwrap_or(30);
-            let page = INDEX_HTML.replace("__POLL_MS__", &(secs.saturating_mul(1000)).to_string());
-            http::Response::html(200, page.as_str())
-        }
+        ("GET", "/") => http::Response::html(200, INDEX_HTML),
         ("POST", "/v1/report") => ingest(&store, &req.body),
         ("GET", "/v1/candidates") => candidates(&store),
         ("POST", "/v1/approve") => approve(&store, &req.body),
