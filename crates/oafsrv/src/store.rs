@@ -102,6 +102,9 @@ pub struct AppRow {
     pub name: String,
     /// Comma-joined feature specs.
     pub feature: String,
+    /// Approved but not yet published (lives in `pending.txt`).
+    #[serde(default)]
+    pub pending: bool,
 }
 
 /// Create/update a feature-library entry.
@@ -417,11 +420,15 @@ impl Store {
             "app {} {} {} {}\n",
             req.appid, req.class_id, name, req.feature
         );
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.dir.join("pending.txt"))?;
-        f.write_all(line.as_bytes())?;
+        // Never append the same signature twice (e.g. re-approving a flow).
+        let existing = fs::read_to_string(self.dir.join("pending.txt")).unwrap_or_default();
+        if !existing.lines().any(|l| l.trim() == line.trim()) {
+            let mut f = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.dir.join("pending.txt"))?;
+            f.write_all(line.as_bytes())?;
+        }
         map.remove(&req.id);
         self.save_candidates(&map)?;
         Ok(())
@@ -455,6 +462,32 @@ impl Store {
                 class_id: app.class_id,
                 name: app.name.clone(),
                 feature: feats.join(","),
+                pending: false,
+            });
+        }
+        // Approved-but-unpublished entries so an approval shows up immediately.
+        let pending = fs::read_to_string(self.dir.join("pending.txt")).unwrap_or_default();
+        for line in pending.lines() {
+            let l = line.trim();
+            if !l.starts_with("app ") {
+                continue;
+            }
+            let mut it = l.splitn(5, char::is_whitespace);
+            let _ = it.next();
+            let Some(id) = it.next().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            let Some(class_id) = it.next().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            let Some(name) = it.next() else { continue };
+            let Some(feature) = it.next() else { continue };
+            rows.push(AppRow {
+                id,
+                class_id,
+                name: name.to_string(),
+                feature: feature.to_string(),
+                pending: true,
             });
         }
         rows.sort_by_key(|r| r.id);
