@@ -114,8 +114,8 @@ pub fn extract_unknown_bytes(bytes: &[u8], db: &FeatureDb) -> Result<Vec<Unknown
         let host = sni
             .or_else(|| ipmap.lookup(&pkt.dst_ip, rec.ts_sec).map(str::to_string))
             .or_else(|| dns.lookup(&pkt.dst_ip, rec.ts_sec).map(|s| s.to_string()));
-        // A host-less flow on an ephemeral port is the inbound response side.
-        if host.is_none() && crate::filter::is_ephemeral(pkt.dst_port) {
+        // A host-less flow cannot become a signature: skip it entirely.
+        if host.is_none() {
             continue;
         }
 

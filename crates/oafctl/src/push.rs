@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use oaf_core::client::{self, TlsOptions};
 use oaf_core::config::Config;
 use oaf_core::feature::db::FeatureDb;
-use oaf_core::filter::{is_ephemeral, is_infra_port, is_local_ip};
+use oaf_core::filter::{is_infra_port, is_local_ip};
 use oaf_core::report::{build_report, Report, UnknownFlow};
 
 /// Aggregates unidentified flows into a reportable form.
@@ -47,7 +47,9 @@ impl UnknownCollector {
         // direction (a client port), not an app. Intranet apps on real service
         // ports (e.g. 192.168.1.10:445) are kept.
         let host = host.map(str::trim).filter(|h| !h.is_empty());
-        if host.is_none() && is_ephemeral(dport) {
+        // A flow with no host cannot be turned into a signature: the port alone
+        // (443/5060/...) is not reviewable, so never upload it.
+        if host.is_none() {
             return;
         }
         let key = (
