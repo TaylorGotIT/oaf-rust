@@ -44,7 +44,7 @@ Description: DPI-based application filter (pure CLI)
  traffic-filtering tool: encrypted signature database, application and
  MAC rules, flow records, and offline pcap analysis. No web UI, no UCI.
 "@
-[System.IO.File]::WriteAllText((Join-Path $control "control"), $controlText, [System.Text.Encoding]::ASCII)
+[System.IO.File]::WriteAllText((Join-Path $control "control"), $controlText + "`n", [System.Text.Encoding]::ASCII)
 [System.IO.File]::WriteAllText((Join-Path $control "conffiles"), "/etc/oaf/config.toml`n", [System.Text.Encoding]::ASCII)
 
 $postinst = @"
@@ -54,14 +54,14 @@ chmod 755 /etc/init.d/oafctl 2>/dev/null || true
 mkdir -p /var/lib/oaf
 exit 0
 "@
-[System.IO.File]::WriteAllText((Join-Path $control "postinst"), $postinst, [System.Text.Encoding]::ASCII)
+[System.IO.File]::WriteAllText((Join-Path $control "postinst"), $postinst + "`n", [System.Text.Encoding]::ASCII)
 
 $prerm = @"
 #!/bin/sh
 /etc/init.d/oafctl stop 2>/dev/null || true
 exit 0
 "@
-[System.IO.File]::WriteAllText((Join-Path $control "prerm"), $prerm, [System.Text.Encoding]::ASCII)
+[System.IO.File]::WriteAllText((Join-Path $control "prerm"), $prerm + "`n", [System.Text.Encoding]::ASCII)
 
 $config = @"
 # OAF-Rust configuration (TOML). See docs/CONFIG_FORMAT.md.
@@ -89,7 +89,7 @@ app_valid_time = 3
 history_data_size = 10
 data_path = "/var/lib/oaf"
 "@
-[System.IO.File]::WriteAllText((Join-Path $data "etc\oaf\config.toml"), $config, [System.Text.Encoding]::ASCII)
+[System.IO.File]::WriteAllText((Join-Path $data "etc\oaf\config.toml"), $config + "`n", [System.Text.Encoding]::ASCII)
 
 $init = @"
 #!/bin/sh /etc/rc.common
@@ -105,7 +105,7 @@ start_service() {
     procd_close_instance
 }
 "@
-[System.IO.File]::WriteAllText((Join-Path $data "etc\init.d\oafctl"), $init, [System.Text.Encoding]::ASCII)
+[System.IO.File]::WriteAllText((Join-Path $data "etc\init.d\oafctl"), $init + "`n", [System.Text.Encoding]::ASCII)
 
 Copy-Item $Binary (Join-Path $data "usr\bin\oafctl") -Force
 
