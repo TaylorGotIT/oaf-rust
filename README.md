@@ -59,6 +59,30 @@ oafctl -c /etc/oaf/config.toml report --pcap capture.pcap --out report.json
 
 输出字段：`proto / dport / host / uri_prefix / payload_fingerprint(SHA-256) / count / bytes / first_seen / last_seen`。补签名后再跑一次，对应流即从报告中消失。
 
+## 特征库维护服务器（oafsrv）
+
+`oafsrv` 是纯 Rust 的签名维护服务（标准库实现，无异步运行时），实现「终端回流 → 审核 → 统一下发」闭环：
+
+```bash
+# 启动服务器（数据目录 + 监听地址）
+oafsrv ./oafsrv-data 0.0.0.0:8700
+
+# 终端上报未识别流
+oafctl -c /etc/oaf/config.toml report --pcap capture.pcap --server http://<server>:8700
+
+# 服务端 HTTP API
+GET  /v1/candidates   查看聚合候选（含建议签名）
+POST /v1/approve      审核：候选 → 签名  {"id","appid","class_id","name","feature"}
+POST /v1/publish      发布：加密 + manifest + sha256
+GET  /v1/manifest     当前 manifest（version / sha256 / url）
+GET  /v1/feature.bin  加密库产物
+
+# 终端同步最新库（校验 sha256 → 解密校验 → 原子应用）
+oafctl -c /etc/oaf/config.toml feature sync --server http://<server>:8700
+```
+
+存储为纯 JSON 文件（`reports.jsonl`、`candidates.json`、`pending.txt`、`base.txt`、`manifest.json`）。
+
 ## OpenWrt / ImmortalWrt 安装
 
 已在 **ImmortalWrt 23.05.2 x86_64** 上实测：`dist/oafctl_0.1.0_x86_64.ipk`（gzipped-tar 包格式，opkg 直接可装）。

@@ -1,0 +1,17 @@
+[package]
+name = "oafsrv"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "OAF-Rust signature maintenance server (pure Rust, std-only HTTP)."
+
+[[bin]]
+name = "oafsrv"
+path = "src/main.rs"
+
+[dependencies]
+oaf-core = { path = "../oaf-core" }
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true

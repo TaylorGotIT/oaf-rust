@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/oaf-core", "crates/oafctl"]
+members = ["crates/oaf-core", "crates/oafctl", "crates/oafsrv"]
 
 [workspace.package]
 version = "0.1.0"

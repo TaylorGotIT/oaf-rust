@@ -1,0 +1,255 @@
+// SPDX-License-Identifier: MIT
+//! Signature server storage: reports, aggregated candidates, approval queue,
+//! and the published (encrypted) feature bundle + manifest.
+
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+
+use oaf_core::feature::crypto::encrypt_feature_file;
+use oaf_core::feature::db::FeatureDb;
+use oaf_core::feature::format::parse_feature_text;
+use oaf_core::hash::{hex, sha256};
+use oaf_core::report::Report;
+
+/// One aggregated, deduplicated unidentified-flow candidate.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Candidate {
+    pub id: String,
+    pub proto: String,
+    pub dport: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uri_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_fingerprint: Option<String>,
+    /// Best-effort feature spec derived from the flow (for the reviewer).
+    pub suggested_feature: String,
+    pub count: u64,
+    pub bytes: u64,
+    pub first_seen: u64,
+    pub last_seen: u64,
+}
+
+/// The published bundle manifest (downloaded by terminals).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Manifest {
+    pub version: String,
+    pub app_count: usize,
+    pub sha256: String,
+    pub url: String,
+    pub published_at: u64,
+}
+
+/// Approval request body: turn a candidate into a concrete signature.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApproveReq {
+    pub id: String,
+    pub appid: u32,
+    pub class_id: u32,
+    pub name: String,
+    pub feature: String,
+}
+
+pub struct Store {
+    dir: PathBuf,
+}
+
+impl Store {
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Store { dir: dir.into() }
+    }
+
+    pub fn init(&self) -> Result<()> {
+        fs::create_dir_all(&self.dir)?;
+        let base = self.dir.join("base.txt");
+        if !base.exists() {
+            fs::write(&base, "version 1\n")?;
+        }
+        Ok(())
+    }
+
+    fn now() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+
+    fn candidate_id(
+        proto: &str,
+        dport: u16,
+        host: Option<&str>,
+        uri: Option<&str>,
+        fp: Option<&str>,
+    ) -> String {
+        let key = format!(
+            "{proto}|{dport}|{}|{}|{}",
+            host.unwrap_or(""),
+            uri.unwrap_or(""),
+            fp.unwrap_or("")
+        );
+        hex(&sha256(key.as_bytes()))[..16].to_string()
+    }
+
+    fn suggested_feature(proto: &str, dport: u16, host: Option<&str>, uri: Option<&str>) -> String {
+        let h = host.unwrap_or("*");
+        let u = uri.unwrap_or("*");
+        if h == "*" && u == "*" {
+            String::new()
+        } else {
+            format!("{proto}:{dport}:{h}:{u}:*")
+        }
+    }
+
+    fn candidates_path(&self) -> PathBuf {
+        self.dir.join("candidates.json")
+    }
+
+    fn load_candidates(&self) -> Result<BTreeMap<String, Candidate>> {
+        let p = self.candidates_path();
+        if !p.exists() {
+            return Ok(BTreeMap::new());
+        }
+        let text = fs::read_to_string(&p)?;
+        Ok(serde_json::from_str(&text).unwrap_or_default())
+    }
+
+    fn save_candidates(&self, map: &BTreeMap<String, Candidate>) -> Result<()> {
+        fs::write(self.candidates_path(), serde_json::to_string_pretty(map)?)?;
+        Ok(())
+    }
+
+    /// Append a report and merge its flows into the candidate set.
+    pub fn ingest(&self, report: &Report) -> Result<usize> {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.dir.join("reports.jsonl"))?;
+        serde_json::to_writer(&mut f, report)?;
+        f.write_all(b"\n")?;
+
+        let mut map = self.load_candidates()?;
+        for flow in &report.flows {
+            let id = Self::candidate_id(
+                &flow.proto,
+                flow.dport,
+                flow.host.as_deref(),
+                flow.uri_prefix.as_deref(),
+                flow.payload_fingerprint.as_deref(),
+            );
+            let suggested = Self::suggested_feature(
+                &flow.proto,
+                flow.dport,
+                flow.host.as_deref(),
+                flow.uri_prefix.as_deref(),
+            );
+            let entry = map.entry(id.clone()).or_insert_with(|| Candidate {
+                id,
+                proto: flow.proto.clone(),
+                dport: flow.dport,
+                host: flow.host.clone(),
+                uri_prefix: flow.uri_prefix.clone(),
+                payload_fingerprint: flow.payload_fingerprint.clone(),
+                suggested_feature: suggested,
+                count: 0,
+                bytes: 0,
+                first_seen: flow.first_seen,
+                last_seen: flow.last_seen,
+            });
+            entry.count += flow.count;
+            entry.bytes += flow.bytes;
+            entry.first_seen = entry.first_seen.min(flow.first_seen);
+            entry.last_seen = entry.last_seen.max(flow.last_seen);
+        }
+        self.save_candidates(&map)?;
+        Ok(report.flows.len())
+    }
+
+    pub fn candidates(&self) -> Result<Vec<Candidate>> {
+        let map = self.load_candidates()?;
+        let mut v: Vec<Candidate> = map.into_values().collect();
+        v.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.dport.cmp(&b.dport)));
+        Ok(v)
+    }
+
+    /// Approve a candidate, appending one signature line to `pending.txt`.
+    pub fn approve(&self, req: &ApproveReq) -> Result<()> {
+        let map = self.load_candidates()?;
+        if !map.contains_key(&req.id) {
+            bail!("no such candidate id: {}", req.id);
+        }
+        parse_feature_text(&req.feature).context("invalid feature spec")?;
+        let line = format!(
+            "app {} {} {} {}\n",
+            req.appid, req.class_id, req.name, req.feature
+        );
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.dir.join("pending.txt"))?;
+        f.write_all(line.as_bytes())?;
+        Ok(())
+    }
+
+    /// Merge the approved signatures into the base DB, encrypt, and publish.
+    pub fn publish(&self) -> Result<Manifest> {
+        let version = Self::now().to_string();
+        let base = fs::read_to_string(self.dir.join("base.txt")).unwrap_or_default();
+        let pending = fs::read_to_string(self.dir.join("pending.txt")).unwrap_or_default();
+
+        let mut out = format!("version {version}\n");
+        for line in base.lines() {
+            let l = line.trim();
+            if l.is_empty() || l.starts_with('#') || l.starts_with("version ") {
+                continue;
+            }
+            out.push_str(l);
+            out.push('\n');
+        }
+        for line in pending.lines() {
+            let l = line.trim();
+            if l.is_empty() || l.starts_with('#') {
+                continue;
+            }
+            out.push_str(l);
+            out.push('\n');
+        }
+
+        let db = FeatureDb::parse(&out)?;
+        let plain = db.to_plaintext()?;
+        let bin = encrypt_feature_file(plain.as_bytes(), 0);
+        fs::write(self.dir.join("feature.bin"), &bin)?;
+
+        let sha = hex(&sha256(&bin));
+        let manifest = Manifest {
+            version: db.version.clone(),
+            app_count: db.app_count(),
+            sha256: sha.clone(),
+            url: "/v1/feature.bin".into(),
+            published_at: Self::now(),
+        };
+        fs::write(
+            self.dir.join("manifest.json"),
+            serde_json::to_string_pretty(&manifest)?,
+        )?;
+        fs::write(self.dir.join("base.txt"), &plain)?;
+        fs::write(self.dir.join("pending.txt"), "")?;
+        Ok(manifest)
+    }
+
+    pub fn manifest(&self) -> Option<Manifest> {
+        let text = fs::read_to_string(self.dir.join("manifest.json")).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+
+    pub fn feature_bin(&self) -> Option<Vec<u8>> {
+        fs::read(self.dir.join("feature.bin")).ok()
+    }
+}

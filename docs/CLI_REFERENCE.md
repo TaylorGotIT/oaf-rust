@@ -32,6 +32,7 @@
 | `feature import <file>` | 导入明文库到活动 feature.bin（自动加密+备份） |
 | `feature export [--out F]` | 导出活动库为明文 |
 | `feature update --url URL` | 下载、校验、原子应用（仅 http://） |
+| `feature sync --server URL` | 从签名服务器拉 manifest + 校验 sha256 + 解密 + 原子应用 |
 | `feature custom list` | 列出自定义签名 |
 | `feature custom add <class_id> <name> <FEATURE>...` | 添加自定义应用（自动分配 appid） |
 | `feature custom remove <appid>` | 删除自定义应用 |
@@ -69,6 +70,7 @@
 ```bash
 oafctl -c /etc/oaf/config.toml report --pcap capture.pcap
 oafctl -c /etc/oaf/config.toml report --pcap capture.pcap --min-count 3 --top 50 --out report.json
+oafctl -c /etc/oaf/config.toml report --pcap capture.pcap --server http://<server>:8700   # 上传
 ```
 
 从 pcap 中抽取**未被特征库识别**的流，聚合为签名级特征并输出 JSON（`schema: 1`）：

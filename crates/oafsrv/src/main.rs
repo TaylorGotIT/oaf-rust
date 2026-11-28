@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: MIT
+//! oafsrv — the OAF-Rust signature maintenance server (pure Rust).
+//!
+//! Endpoints:
+//!   POST /v1/report       ingest a terminal report
+//!   GET  /v1/candidates   list aggregated unidentified-flow candidates
+//!   POST /v1/approve      approve a candidate as a signature
+//!   POST /v1/publish      build + encrypt + sign (manifest) the bundle
+//!   GET  /v1/manifest     serve the current manifest
+//!   GET  /v1/feature.bin  serve the encrypted bundle
+//!
+//! Usage: oafsrv [data-dir] [bind-addr]
+//!   data-dir  default "oafsrv-data"
+//!   bind-addr default "127.0.0.1:8700"
+
+mod http;
+mod store;
+
+use std::sync::{Arc, Mutex};
+
+use anyhow::Result;
+use serde_json::{json, Value};
+
+use store::{ApproveReq, Store};
+
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    let data_dir = args
+        .get(1)
+        .cloned()
+        .unwrap_or_else(|| "oafsrv-data".to_string());
+    let addr = args
+        .get(2)
+        .cloned()
+        .unwrap_or_else(|| "127.0.0.1:8700".to_string());
+
+    let store = Arc::new(Mutex::new(Store::new(data_dir)));
+    store.lock().unwrap().init()?;
+
+    http::serve(&addr, move |req| route(&store, req))?;
+    Ok(())
+}
+
+fn route(store: &Mutex<Store>, req: http::Request) -> http::Response {
+    let store = store.lock().unwrap();
+    match (req.method.as_str(), req.path.as_str()) {
+        ("POST", "/v1/report") => ingest(&store, &req.body),
+        ("GET", "/v1/candidates") => candidates(&store),
+        ("POST", "/v1/approve") => approve(&store, &req.body),
+        ("POST", "/v1/publish") => publish(&store),
+        ("GET", "/v1/manifest") => manifest(&store),
+        ("GET", "/v1/feature.bin") => feature_bin(&store),
+        _ => http::Response::not_found(),
+    }
+}
+
+fn ingest(store: &Store, body: &[u8]) -> http::Response {
+    match serde_json::from_slice::<oaf_core::report::Report>(body) {
+        Ok(report) => match store.ingest(&report) {
+            Ok(n) => ok(json!({ "ok": true, "received": n })),
+            Err(e) => err(500, &format!("{e}")),
+        },
+        Err(e) => err(400, &format!("bad report: {e}")),
+    }
+}
+
+fn candidates(store: &Store) -> http::Response {
+    match store.candidates() {
+        Ok(v) => ok(json!(v)),
+        Err(e) => err(500, &format!("{e}")),
+    }
+}
+
+fn approve(store: &Store, body: &[u8]) -> http::Response {
+    match serde_json::from_slice::<ApproveReq>(body) {
+        Ok(req) => match store.approve(&req) {
+            Ok(()) => ok(json!({ "ok": true })),
+            Err(e) => err(400, &format!("{e}")),
+        },
+        Err(e) => err(400, &format!("bad approve request: {e}")),
+    }
+}
+
+fn publish(store: &Store) -> http::Response {
+    match store.publish() {
+        Ok(m) => ok(json!(m)),
+        Err(e) => err(500, &format!("{e}")),
+    }
+}
+
+fn manifest(store: &Store) -> http::Response {
+    match store.manifest() {
+        Some(m) => ok(json!(m)),
+        None => http::Response::not_found(),
+    }
+}
+
+fn feature_bin(store: &Store) -> http::Response {
+    match store.feature_bin() {
+        Some(bin) => http::Response::binary(200, bin),
+        None => http::Response::not_found(),
+    }
+}
+
+fn ok(v: Value) -> http::Response {
+    http::Response::json(200, serde_json::to_vec(&v).unwrap_or_default())
+}
+
+fn err(status: u16, msg: &str) -> http::Response {
+    let v = json!({ "error": msg });
+    http::Response::json(status, serde_json::to_vec(&v).unwrap_or_default())
+}

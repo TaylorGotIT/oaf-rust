@@ -144,6 +144,11 @@ enum FeatureSub {
         #[arg(long, value_name = "URL")]
         url: String,
     },
+    /// Pull the latest bundle from a signature server (manifest + sha256 verify).
+    Sync {
+        #[arg(long, value_name = "URL")]
+        server: String,
+    },
     /// Manage custom application signatures.
     Custom(CustomCmd),
     /// Test the matcher against a pcap capture.
@@ -320,6 +325,9 @@ struct ReportCmd {
     /// Write the report JSON to a file instead of stdout.
     #[arg(short, long, value_name = "FILE")]
     out: Option<PathBuf>,
+    /// Upload the report to a signature-maintenance server (http://host:port).
+    #[arg(long, value_name = "URL")]
+    server: Option<String>,
 }
 
 fn main() {
@@ -598,6 +606,28 @@ fn cmd_feature(cli: &Cli, cmd: &FeatureSub) -> anyhow::Result<()> {
             install_feature_bin(cli, &resp)?;
             println!(
                 "updated feature db to {} ({} apps)",
+                db.version,
+                db.app_count()
+            );
+        }
+        FeatureSub::Sync { server } => {
+            let base = server.trim_end_matches('/');
+            let manifest_bytes = download(&format!("{base}/v1/manifest"))?;
+            let m: serde_json::Value = serde_json::from_slice(&manifest_bytes)?;
+            let expected_sha = m["sha256"].as_str().unwrap_or("").to_string();
+            let url_path = m["url"].as_str().unwrap_or("/v1/feature.bin").to_string();
+
+            let bin = download(&format!("{base}{url_path}"))?;
+            if !expected_sha.is_empty() {
+                let actual = oaf_core::hash::hex(&oaf_core::hash::sha256(&bin));
+                if actual != expected_sha {
+                    anyhow::bail!("sha256 mismatch: manifest={expected_sha} actual={actual}");
+                }
+            }
+            let db = FeatureDb::from_encrypted(&bin)?; // validate (decrypt + parse)
+            install_feature_bin(cli, &bin)?;
+            println!(
+                "synced feature db to version {} ({} apps)",
                 db.version,
                 db.app_count()
             );
@@ -954,6 +984,16 @@ fn cmd_report(cli: &Cli, r: &ReportCmd) -> anyhow::Result<()> {
     }
     let report = oaf_core::report::build_report(&db, flows);
     let json = serde_json::to_string_pretty(&report)?;
+
+    if let Some(server) = &r.server {
+        let url = format!("{}/v1/report", server.trim_end_matches('/'));
+        let resp = http_post(&url, json.as_bytes())?;
+        println!(
+            "uploaded {} unknown flows to {server}: {}",
+            report.flows.len(),
+            String::from_utf8_lossy(&resp).trim()
+        );
+    }
     match &r.out {
         Some(path) => {
             fs::write(path, &json)?;
@@ -963,7 +1003,11 @@ fn cmd_report(cli: &Cli, r: &ReportCmd) -> anyhow::Result<()> {
                 report.flows.len()
             );
         }
-        None => print(cli, &serde_json::to_value(&report)?),
+        None => {
+            if r.server.is_none() {
+                print(cli, &serde_json::to_value(&report)?);
+            }
+        }
     }
     Ok(())
 }
@@ -1083,12 +1127,12 @@ fn analyze_pcap(
     Ok(records)
 }
 
-/// Minimal plain-HTTP GET (no external HTTP client dependency).
+/// Minimal plain-HTTP request (no external HTTP client dependency).
 ///
 /// Note: HTTPS is intentionally not implemented here to keep the dependency
 /// surface small; use `oafctl feature import <file>` after downloading a
 /// database out-of-band when HTTPS is required.
-fn download(url: &str) -> anyhow::Result<Vec<u8>> {
+fn http_request(method: &str, url: &str, body: &[u8]) -> anyhow::Result<Vec<u8>> {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpStream;
     use std::time::Duration;
@@ -1098,8 +1142,8 @@ fn download(url: &str) -> anyhow::Result<Vec<u8>> {
         (h.to_string(), format!("/{}", p))
     } else {
         anyhow::bail!(
-            "only plain http:// URLs are supported by the built-in downloader; \
-             download the database out-of-band and use `oafctl feature import <file>`"
+            "only plain http:// URLs are supported by the built-in client; \
+             use HTTPS via a reverse proxy or import out-of-band"
         );
     };
 
@@ -1110,18 +1154,20 @@ fn download(url: &str) -> anyhow::Result<Vec<u8>> {
     };
 
     let mut stream = TcpStream::connect(&host_port)?;
-    stream.set_read_timeout(Some(Duration::from_secs(20)))?;
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(20)));
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     write!(
         stream,
-        "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nUser-Agent: oafctl/0.1\r\n\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Length: {}\r\nConnection: close\r\nUser-Agent: oafctl/0.1\r\n\r\n",
+        body.len()
     )?;
+    stream.write_all(body)?;
 
     let mut reader = BufReader::new(stream);
     let mut status = String::new();
     reader.read_line(&mut status)?;
-    if !status.contains("200") {
-        anyhow::bail!("download failed: {}", status.trim());
+    if !status.contains("200") && !status.contains("201") {
+        anyhow::bail!("HTTP request failed: {}", status.trim());
     }
     loop {
         let mut line = String::new();
@@ -1130,7 +1176,15 @@ fn download(url: &str) -> anyhow::Result<Vec<u8>> {
             break;
         }
     }
-    let mut body = Vec::new();
-    reader.read_to_end(&mut body)?;
-    Ok(body)
+    let mut out = Vec::new();
+    reader.read_to_end(&mut out)?;
+    Ok(out)
+}
+
+fn download(url: &str) -> anyhow::Result<Vec<u8>> {
+    http_request("GET", url, b"")
+}
+
+fn http_post(url: &str, body: &[u8]) -> anyhow::Result<Vec<u8>> {
+    http_request("POST", url, body)
 }
