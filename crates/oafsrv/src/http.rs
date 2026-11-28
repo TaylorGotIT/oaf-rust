@@ -24,6 +24,8 @@ pub struct Response {
     pub status: u16,
     pub content_type: String,
     pub body: Vec<u8>,
+    /// Send `Cache-Control: no-store` (dynamic HTML must never be cached).
+    pub no_store: bool,
 }
 
 impl Response {
@@ -32,6 +34,7 @@ impl Response {
             status,
             content_type: "application/json".into(),
             body,
+            no_store: false,
         }
     }
 
@@ -40,6 +43,7 @@ impl Response {
             status,
             content_type: "text/plain; charset=utf-8".into(),
             body: body.into(),
+            no_store: false,
         }
     }
 
@@ -48,6 +52,7 @@ impl Response {
             status,
             content_type: "application/octet-stream".into(),
             body,
+            no_store: false,
         }
     }
 
@@ -56,6 +61,7 @@ impl Response {
             status,
             content_type: "text/html; charset=utf-8".into(),
             body: body.into(),
+            no_store: true,
         }
     }
 
@@ -164,11 +170,16 @@ fn write_response(stream: &mut TcpStream, response: &Response) -> std::io::Resul
         _ => "OK",
     };
     let head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n{}\r\n",
         response.status,
         reason,
         response.content_type,
-        response.body.len()
+        response.body.len(),
+        if response.no_store {
+            "Cache-Control: no-store\r\n"
+        } else {
+            ""
+        }
     );
     stream.write_all(head.as_bytes())?;
     stream.write_all(&response.body)?;
