@@ -61,6 +61,16 @@
     <button onclick="load()">刷新</button>
     <span id="msg"></span>
   </div>
+  <div class="bar">
+    <input id="rq" placeholder="筛选 host / appid / 端口" size="22" oninput="renderReview()">
+    <select id="rsort" onchange="renderReview()">
+      <option value="count">按次数（多→少）</option>
+      <option value="host">按域名</option>
+      <option value="dport">按端口</option>
+    </select>
+    <button class="danger" onclick="deleteNoHost()">删除无域名</button>
+    <span id="rstat" class="muted"></span>
+  </div>
   <div class="card">
     <table id="tbl">
       <thead>
@@ -155,9 +165,29 @@ function checked(cls) {
 }
 
 /* ---------------- 审核台 ---------------- */
+let reviewRows = [];
+
 async function load() {
   setMsg('');
-  const rows = await (await fetch('/v1/candidates')).json();
+  reviewRows = await (await fetch('/v1/candidates')).json();
+  renderReview();
+}
+
+function renderReview() {
+  const q = ($('#rq')?.value || '').trim().toLowerCase();
+  const sort = $('#rsort')?.value || 'count';
+  let rows = reviewRows.slice();
+  if (q) {
+    rows = rows.filter((c) =>
+      (c.host || '').toLowerCase().includes(q) ||
+      (c.ai_app || '').toLowerCase().includes(q) ||
+      String(c.dport).includes(q) ||
+      String(c.count).includes(q));
+  }
+  if (sort === 'host') rows.sort((a, b) => (a.host || '~').localeCompare(b.host || '~'));
+  else if (sort === 'dport') rows.sort((a, b) => a.dport - b.dport || (b.count || 0) - (a.count || 0));
+  else rows.sort((a, b) => (b.count || 0) - (a.count || 0));
+
   const tb = $('#tbl tbody'); tb.innerHTML = '';
   $('#empty').style.display = rows.length ? 'none' : 'block';
   for (const c of rows) {
@@ -180,6 +210,22 @@ async function load() {
       '<td><button class="ok" onclick="approve(\'' + esc(c.id) + '\')">审核</button></td>';
     tb.appendChild(tr);
   }
+  const noHost = reviewRows.filter((c) => !c.host).length;
+  if ($('#rstat')) {
+    $('#rstat').textContent = `共 ${reviewRows.length} 条，无域名 ${noHost} 条` + (q ? `，筛选后 ${rows.length} 条` : '');
+  }
+}
+
+async function deleteNoHost() {
+  const ids = reviewRows.filter((c) => !c.host).map((c) => c.id);
+  if (!ids.length) { setMsg('没有无域名的候选'); return; }
+  if (!confirm('删除 ' + ids.length + ' 条无域名的候选？')) return;
+  const r = await fetch('/v1/candidates/delete', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ids }),
+  });
+  const j = await r.json();
+  setMsg(j.ok ? ('✓ 已删除 ' + j.deleted + ' 条无域名候选') : ('✗ ' + JSON.stringify(j)));
+  if (j.ok) load();
 }
 
 async function approve(id) {
