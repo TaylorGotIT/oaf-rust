@@ -152,7 +152,7 @@ oafctl ai suggest --server http://<server>:8700 \
 
 ## OpenWrt / ImmortalWrt 安装
 
-已在 **ImmortalWrt 23.05.2 x86_64** 上实测：`dist/oafctl_0.4.7_x86_64.ipk`（gzipped-tar 包格式，opkg 直接可装）。完整步骤见 [docs/OPENWRT_INSTALL.md](docs/OPENWRT_INSTALL.md)。
+已在 **ImmortalWrt 23.05.2 x86_64** 上实测：`dist/oafctl_0.4.8_x86_64.ipk`（gzipped-tar 包格式，opkg 直接可装）。完整步骤见 [docs/OPENWRT_INSTALL.md](docs/OPENWRT_INSTALL.md)。
 
 ### 安装依赖
 
@@ -175,7 +175,7 @@ opkg install kmod-nfnetlink-queue iptables-mod-nfqueue
 ### 安装与运行
 
 ```bash
-opkg install oafctl_0.4.7_x86_64.ipk
+opkg install oafctl_0.4.8_x86_64.ipk
 oafctl -c /etc/oaf/config.toml status
 
 # 观测模式（默认）：实时抓包 → 应用流量表（不拦）

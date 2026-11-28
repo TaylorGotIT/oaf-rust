@@ -37,7 +37,7 @@ lsmod | grep nfnetlink_queue
 ## 2. 安装 oafctl
 
 ```sh
-opkg install oafctl_0.4.7_x86_64.ipk
+opkg install oafctl_0.4.8_x86_64.ipk
 oafctl -c /etc/oaf/config.toml status
 oafctl -c /etc/oaf/config.toml feature list
 ```

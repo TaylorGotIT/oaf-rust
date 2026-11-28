@@ -22,7 +22,7 @@
 
 ## 4. 可拓展性
 
-1. **去内核模块**：以用户态 NFQUEUE 引擎替代内核模块（Linux 专属阶段），`CaptureBackend` trait 可插拔（NFQUEUE / pcap / null）。
+1. **去内核模块**：以用户态引擎替代内核模块（Linux 专属），`CaptureBackend` trait 可插拔（AF_PACKET 观测 / NFQUEUE 裁决 / pcap / null）。
 2. **单一版本化配置**：`config.toml`（含 `schema_version`），缺失生成默认值，版本不匹配拒绝并提示。
 3. **特征库热更新 + 原子替换 + 回滚**：validate → backup → atomic rename，失败回滚。
 4. **插件化匹配**：`Matcher` trait + 特征库索引，便于后续加深度 DPI 适配。
@@ -38,10 +38,15 @@
 - [x] P2 特征库：decrypt/encrypt/validate/import/export/update/custom add|remove|list。
 - [x] 样例特征库 + `feature test --pcap` / `analyze --pcap` 离线验证。
 - [x] 文档：ARCHITECTURE / FEATURE_DB_FORMAT / CONFIG_FORMAT / CLI_REFERENCE。
+- [x] 实时引擎：`CaptureBackend` trait + AF_PACKET 观测（应用流量表）+ NFQUEUE 裁决（真正拦截）+ 自动规则生命周期（`--queue-bypass` fail-open）。
+- [x] DNS 关联：`report` 两遍扫描，DNS A/AAAA 补全无 SNI / QUIC 流的 host。
+- [x] 服务端 `oafsrv`：审核台 / 特征库 CRUD / 签名发布 / `/v1/report` / AI 分析 / 同步日志 / 每日定时同步；HTTPS 安装脚本 + systemd。
+- [x] 客户端：`feature sync`（手动/每日 `sync_at` 自动）。
+- [x] 文档补充：OPENWRT_INSTALL（安装依赖 + 拦截配置）。
 
 ## 6. 假设与决策
 
 - 许可：MIT。
 - 配置默认路径：Linux `/etc/oaf/config.toml`（`XDG_CONFIG_HOME` 可覆盖），Windows `%PROGRAMDATA%\oaf\config.toml`，`-c` 可覆盖；`OAF_CONFIG` 环境变量优先级最高。
 - 服务管理：守护进程 12-factor 前台运行，提供 `oafd.service` 参考；不依赖 procd。
-- 范围：核心 + CLI + 特征库已交付（跨平台可测）；实时 NFQUEUE 裁决为后续 Linux 专属阶段。
+- 范围：核心 + CLI + 特征库 + 服务端 + 实时引擎（AF_PACKET 观测 / NFQUEUE 裁决）已交付。Windows 构建无 TLS（`ring` 需 C 编译器），Linux / musl 完整。
