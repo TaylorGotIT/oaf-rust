@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OAF-Rust 特征库审核台</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; margin: 0; padding: 20px; background: #f6f7f9; color: #1f2328; }
+  h1 { font-size: 18px; margin: 0 0 14px; }
+  .bar { display: flex; gap: 8px; align-items: center; margin-bottom: 12px; flex-wrap: wrap; }
+  button { font: inherit; padding: 5px 12px; border: 1px solid #d0d7de; border-radius: 6px; background: #fff; cursor: pointer; }
+  button:hover { background: #f3f4f6; }
+  button.primary { background: #1f6feb; border-color: #1f6feb; color: #fff; }
+  button.primary:hover { background: #1a5fd0; }
+  #msg { font-size: 13px; color: #57606a; margin-left: 6px; }
+  .card { background: #fff; border: 1px solid #d0d7de; border-radius: 8px; overflow: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { padding: 7px 9px; text-align: left; border-bottom: 1px solid #eaeef2; white-space: nowrap; }
+  th { background: #f6f8fa; font-weight: 600; position: sticky; top: 0; }
+  tr:last-child td { border-bottom: 0; }
+  input { font: inherit; padding: 3px 6px; border: 1px solid #d0d7de; border-radius: 5px; }
+  .muted { color: #8b949e; }
+  .pill { display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: 12px; background: #ddf4e4; color: #116329; }
+  .empty { padding: 24px; text-align: center; color: #8b949e; }
+</style>
+</head>
+<body>
+<h1>OAF-Rust 特征库审核台</h1>
+<div class="bar">
+  <button class="primary" onclick="analyze()">AI 分析</button>
+  <button onclick="publish()">发布</button>
+  <button onclick="load()">刷新</button>
+  <span id="msg"></span>
+</div>
+<div class="card">
+  <table id="tbl">
+    <thead>
+      <tr>
+        <th>proto</th><th>dport</th><th>host</th><th>uri</th><th>count</th>
+        <th>AI app</th><th>class</th><th>conf</th><th>reason</th>
+        <th>appid</th><th>name</th><th>feature</th><th></th>
+      </tr>
+    </thead>
+    <tbody></tbody>
+  </table>
+  <div class="empty" id="empty" style="display:none">暂无候选，先让终端 `report --server` 上报。</div>
+</div>
+<script>
+const $ = (s) => document.querySelector(s);
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function setMsg(t) { $('#msg').textContent = t; }
+function hashName(s) { let h = 0; for (const ch of String(s)) h = (h * 31 + ch.charCodeAt(0)) | 0; return Math.abs(h); }
+
+async function load() {
+  setMsg('');
+  const rows = await (await fetch('/v1/candidates')).json();
+  const tb = $('#tbl tbody');
+  tb.innerHTML = '';
+  $('#empty').style.display = rows.length ? 'none' : 'block';
+  for (const c of rows) {
+    const name = c.ai_app || '';
+    const feature = c.ai_feature || c.suggested_feature || '';
+    const appid = name ? 900000 + (hashName(name) % 100000) : '';
+    const tr = document.createElement('tr');
+    tr.innerHTML =
+      '<td>' + esc(c.proto) + '</td><td>' + esc(c.dport) + '</td>' +
+      '<td>' + esc(c.host || '*') + '</td><td>' + esc(c.uri_prefix || '*') + '</td>' +
+      '<td>' + esc(c.count) + '</td>' +
+      '<td>' + (c.ai_app ? '<span class="pill">' + esc(c.ai_app) + '</span>' : '<span class="muted">—</span>') + '</td>' +
+      '<td>' + esc(c.ai_class || '—') + '</td>' +
+      '<td>' + esc(c.ai_confidence ?? '—') + '</td>' +
+      '<td class="muted">' + esc(c.ai_reason || '') + '</td>' +
+      '<td><input id="appid_' + esc(c.id) + '" value="' + esc(appid) + '" size="6"></td>' +
+      '<td><input id="name_' + esc(c.id) + '" value="' + esc(name) + '" size="10"></td>' +
+      '<td><input id="feat_' + esc(c.id) + '" value="' + esc(feature) + '" size="26"></td>' +
+      '<td><button onclick="approve(\'' + esc(c.id) + '\')">审核</button></td>';
+    tb.appendChild(tr);
+  }
+}
+
+async function approve(id) {
+  const body = {
+    id: id,
+    appid: Number($('#appid_' + id).value) || 900000,
+    class_id: 0,
+    name: $('#name_' + id).value,
+    feature: $('#feat_' + id).value,
+  };
+  const r = await fetch('/v1/approve', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const j = await r.json();
+  setMsg(j.ok ? '已审核并加入待发布: ' + body.name : '失败: ' + JSON.stringify(j));
+}
+
+async function analyze() {
+  setMsg('AI 分析中…');
+  const r = await fetch('/v1/analyze', { method: 'POST' });
+  const j = await r.json();
+  setMsg(j.ok ? 'AI 分析完成，新增 ' + j.analyzed + ' 条建议' : '失败: ' + JSON.stringify(j));
+  load();
+}
+
+async function publish() {
+  setMsg('发布中…');
+  const r = await fetch('/v1/publish', { method: 'POST' });
+  const j = await r.json();
+  setMsg(j.version ? '已发布 v' + j.version + '（' + j.app_count + ' 个应用）' : '失败: ' + JSON.stringify(j));
+}
+
+load();
+</script>
+</body>
+</html>

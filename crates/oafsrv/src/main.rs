@@ -25,6 +25,9 @@ use serde_json::{json, Value};
 
 use store::{AnnotateReq, ApproveReq, Store};
 
+/// Embedded single-page review console.
+const INDEX_HTML: &str = include_str!("index.html");
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let data_dir = args
@@ -54,6 +57,7 @@ fn main() -> Result<()> {
 fn route(store: &Mutex<Store>, req: http::Request) -> http::Response {
     let store = store.lock().unwrap();
     match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/") => http::Response::html(200, INDEX_HTML),
         ("POST", "/v1/report") => ingest(&store, &req.body),
         ("GET", "/v1/candidates") => candidates(&store),
         ("POST", "/v1/approve") => approve(&store, &req.body),

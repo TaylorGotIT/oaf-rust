@@ -47,6 +47,14 @@ impl Response {
         }
     }
 
+    pub fn html(status: u16, body: impl Into<Vec<u8>>) -> Self {
+        Response {
+            status,
+            content_type: "text/html; charset=utf-8".into(),
+            body: body.into(),
+        }
+    }
+
     pub fn not_found() -> Self {
         Response::text(404, "not found\n")
     }

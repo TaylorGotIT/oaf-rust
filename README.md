@@ -89,6 +89,8 @@ oafctl -c /etc/oaf/config.toml feature sync --server http://<server>:8700
 
 存储为纯 JSON 文件（`reports.jsonl`、`candidates.json`、`pending.txt`、`base.txt`、`manifest.json`）。
 
+浏览器打开 `http://<server>:8700/` 即为 **Web 审核台**（候选列表 + AI 建议 + 分析/审核/发布按钮，单页内嵌、零依赖）。
+
 签名：服务端第三参数传 64 位 hex 密钥后，manifest 带 HMAC-SHA256 签名；终端 `config set global.sign_key <同密钥>` 后 `feature sync` 会验签。
 
 ## AI 初判（ai suggest）
