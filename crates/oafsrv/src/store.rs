@@ -423,19 +423,25 @@ impl Store {
             if c.ai_app.is_some() {
                 continue;
             }
-            if let Ok(sug) = ai.analyze(
+            match ai.analyze(
                 &c.proto,
                 c.dport,
                 c.host.as_deref(),
                 c.uri_prefix.as_deref(),
                 c.payload_fingerprint.as_deref(),
             ) {
-                c.ai_app = Some(sug.app);
-                c.ai_class = Some(sug.class);
-                c.ai_feature = Some(sug.feature);
-                c.ai_confidence = Some(sug.confidence);
-                c.ai_reason = Some(sug.reason);
-                n += 1;
+                Ok(sug) => {
+                    c.ai_app = Some(sug.app);
+                    c.ai_class = Some(sug.class);
+                    c.ai_feature = Some(sug.feature);
+                    c.ai_confidence = Some(sug.confidence);
+                    c.ai_reason = Some(sug.reason);
+                    n += 1;
+                }
+                Err(e) => eprintln!(
+                    "oafsrv: AI analyze failed for {}:{} host={:?}: {e:#}",
+                    c.proto, c.dport, c.host
+                ),
             }
         }
         if n > 0 {

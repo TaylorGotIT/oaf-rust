@@ -81,15 +81,57 @@ fn read_response<R: BufRead>(mut reader: R) -> Result<Vec<u8>> {
             status.trim()
         )));
     }
+    let mut chunked = false;
+    let mut content_length: Option<usize> = None;
     loop {
         let mut line = String::new();
         let n = reader.read_line(&mut line)?;
         if n == 0 || line == "\r\n" || line == "\n" {
             break;
         }
+        if let Some((k, v)) = line.trim().split_once(':') {
+            let k = k.trim().to_ascii_lowercase();
+            let v = v.trim().to_ascii_lowercase();
+            if k == "transfer-encoding" && v.contains("chunked") {
+                chunked = true;
+            } else if k == "content-length" {
+                content_length = v.parse().ok();
+            }
+        }
     }
     let mut out = Vec::new();
-    reader.read_to_end(&mut out)?;
+    if chunked {
+        // Decode the chunked transfer encoding.
+        loop {
+            let mut size_line = String::new();
+            if reader.read_line(&mut size_line)? == 0 {
+                break;
+            }
+            let size_str = size_line.trim().split(';').next().unwrap_or("");
+            let size = usize::from_str_radix(size_str, 16).unwrap_or(0);
+            if size == 0 {
+                // Consume optional trailers until the blank line.
+                loop {
+                    let mut t = String::new();
+                    if reader.read_line(&mut t)? == 0 || t == "\r\n" || t == "\n" {
+                        break;
+                    }
+                }
+                break;
+            }
+            let mut chunk = vec![0u8; size];
+            reader.read_exact(&mut chunk)?;
+            out.extend_from_slice(&chunk);
+            let mut crlf = String::new();
+            reader.read_line(&mut crlf)?;
+        }
+    } else if let Some(n) = content_length {
+        let mut buf = vec![0u8; n];
+        reader.read_exact(&mut buf)?;
+        out = buf;
+    } else {
+        reader.read_to_end(&mut out)?;
+    }
     Ok(out)
 }
 

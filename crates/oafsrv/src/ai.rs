@@ -67,7 +67,9 @@ impl AiConfig {
         let prompt = format!(
             "Identify this unidentified network flow for a DPI / app-control system.\n\
              proto={}\ndport={}\nhost={}\nuri={}\npayload_sha256={}\n\n\
-             Reply with JSON only, shape: \
+             IMPORTANT: output exactly one JSON object and nothing else — no \
+             markdown fences, no numbering, no explanation before or after.\n\
+             Shape: \
              {{\"app\":\"name\",\"class\":\"category\",\"feature\":\"proto:port:host:uri:payload\",\
              \"confidence\":0.0,\"reason\":\"...\"}}. \
              In `feature`, use concrete values where known and `*` for unknown fields, \
@@ -101,8 +103,50 @@ impl AiConfig {
             .as_str()
             .ok_or_else(|| anyhow!("unexpected LLM response (no choices[0].message.content)"))?;
         let content = strip_code_fence(content);
-        Ok(serde_json::from_str(content)?)
+        // Models sometimes wrap the object in prose or extra fences: take the
+        // first complete JSON object instead of trusting the whole payload.
+        let json = extract_first_json_object(content).unwrap_or(content);
+        match serde_json::from_str(json) {
+            Ok(s) => Ok(s),
+            Err(e) => {
+                eprintln!("oafsrv: AI raw content: {content}");
+                Err(anyhow!("LLM JSON parse failed: {e}"))
+            }
+        }
     }
+}
+
+/// Extract the first balanced `{...}` object from `s` (string-aware).
+fn extract_first_json_object(s: &str) -> Option<&str> {
+    let start = s.find('{')?;
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    for (i, &c) in bytes.iter().enumerate().skip(start) {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if c == b'\\' {
+                esc = true;
+            } else if c == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match c {
+            b'"' => in_str = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&s[start..=i]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn strip_code_fence(s: &str) -> &str {
