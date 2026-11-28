@@ -152,6 +152,7 @@ pub fn run_capture(cfg: Config, db: FeatureDb) -> Result<()> {
     let mut unknown = crate::push::UnknownCollector::new();
     let mut last_push = now_secs();
     let mut streams = oaf_core::stream::StreamCache::new();
+    let mut ipmap = oaf_core::ipmap::IpDomainCache::new();
     let mut frags = FragmentCache::new();
     let report_interval = cfg.global.report_interval_secs.max(10);
     loop {
@@ -178,7 +179,11 @@ pub fn run_capture(cfg: Config, db: FeatureDb) -> Result<()> {
                     let src_mac = mac_of(&frame.data);
                     // Always feed the stream cache: it both reassembles split
                     // ClientHellos and remembers the host for later packets.
-                    let host = streams.feed(&pkt, now).or_else(|| pkt.host.clone());
+                    let sni = streams.feed(&pkt, now).or_else(|| pkt.host.clone());
+                    if let Some(s) = &sni {
+                        ipmap.observe(&pkt.dst_ip, s, now);
+                    }
+                    let host = sni.or_else(|| ipmap.lookup(&pkt.dst_ip, now).map(str::to_string));
                     let ctx = MatchContext {
                         protocol: pkt.protocol,
                         dest_port: Some(pkt.dst_port),
@@ -232,6 +237,7 @@ pub fn run_capture(cfg: Config, db: FeatureDb) -> Result<()> {
             last_flush = now;
             streams.expire(now);
             frags.expire(now);
+            ipmap.expire(now);
         }
         if now >= last_push + report_interval {
             if let Some(report) = unknown.take(&db) {

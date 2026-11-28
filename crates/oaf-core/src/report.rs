@@ -88,6 +88,8 @@ pub fn extract_unknown_bytes(bytes: &[u8], db: &FeatureDb) -> Result<Vec<Unknown
     let mut reader = PcapReader::parse(bytes)?;
     // Reassemble split ClientHellos so large browser handshakes yield an SNI.
     let mut streams = crate::stream::StreamCache::new();
+    // Remember the domain seen per destination IP for host-less flows.
+    let mut ipmap = crate::ipmap::IpDomainCache::new();
     // Key: (proto, dport, host, uri_prefix, fingerprint)
     let mut map: BTreeMap<FlowKey, Agg> = BTreeMap::new();
 
@@ -99,10 +101,14 @@ pub fn extract_unknown_bytes(bytes: &[u8], db: &FeatureDb) -> Result<Vec<Unknown
         if pkt.dst_port == 53 || pkt.src_port == 53 {
             continue;
         }
-        // Reassembled SNI first, then the single-packet host, then DNS cache.
-        let host = streams
-            .feed(&pkt, rec.ts_sec)
-            .or_else(|| pkt.host.clone())
+        // The reassembled SNI (or single-packet host) is authoritative; learn
+        // it per destination IP, then fall back to it for host-less flows.
+        let sni = streams.feed(&pkt, rec.ts_sec).or_else(|| pkt.host.clone());
+        if let Some(s) = &sni {
+            ipmap.observe(&pkt.dst_ip, s, rec.ts_sec);
+        }
+        let host = sni
+            .or_else(|| ipmap.lookup(&pkt.dst_ip, rec.ts_sec).map(str::to_string))
             .or_else(|| dns.lookup(&pkt.dst_ip, rec.ts_sec).map(|s| s.to_string()));
 
         let ctx = MatchContext {

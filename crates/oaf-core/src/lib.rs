@@ -14,6 +14,7 @@ pub mod error;
 pub mod feature;
 pub mod frag;
 pub mod hash;
+pub mod ipmap;
 pub mod matcher;
 pub mod model;
 pub mod packet;
