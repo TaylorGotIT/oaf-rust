@@ -576,6 +576,10 @@ impl Store {
                 Err(e) => errors.push(format!("{}: {e}", req.id)),
             }
         }
+        // 审批即发布：把 pending 合并进特征库并生成新版本
+        if n > 0 {
+            self.publish()?;
+        }
         Ok((n, errors))
     }
 

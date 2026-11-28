@@ -103,7 +103,10 @@ fn candidates(store: &Store) -> http::Response {
 
 fn approve(store: &Store, body: &[u8]) -> http::Response {
     match serde_json::from_slice::<ApproveReq>(body) {
-        Ok(req) => match store.approve(&req) {
+        Ok(req) => match store
+            .approve(&req)
+            .and_then(|()| store.publish().map(|_| ()))
+        {
             Ok(()) => ok(json!({ "ok": true })),
             Err(e) => err(400, &format!("{e}")),
         },
