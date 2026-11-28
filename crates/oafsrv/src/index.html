@@ -127,6 +127,7 @@
     <button class="ok" onclick="saveApp()">保存</button>
     <button onclick="resetAppForm()">清空</button>
     <button class="danger" onclick="batchDeleteApps()">批量删除</button>
+    <button class="primary" onclick="aiIcons()">AI 补全图标</button>
     <button onclick="loadApps()">刷新</button>
     <span id="appMsg"></span>
   </div>
@@ -246,6 +247,15 @@ function iconFilePicked(input) {
   const rd = new FileReader();
   rd.onload = () => { $('#iconSvg').value = String(rd.result || ''); };
   rd.readAsText(f);
+}
+
+async function aiIcons() {
+  setAppMsg('AI 正在补全缺失图标（一次性批量生成，可能较慢）…');
+  const r = await fetch('/v1/icons/ai', { method: 'POST' });
+  const j = await r.json();
+  setAppMsg(j.ok ? ('✓ AI 已生成 ' + j.generated + ' 个图标') : ('✗ ' + JSON.stringify(j)));
+  iconsLoaded = false;
+  loadApps();
 }
 
 function showTab(name) {

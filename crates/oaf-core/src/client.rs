@@ -47,8 +47,8 @@ pub fn request(
     };
 
     let mut stream = TcpStream::connect(&host_port)?;
-    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    stream.set_read_timeout(Some(Duration::from_secs(300)))?;
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(300)));
     let mut msg = head_string(method, &path, &host, body.len(), headers).into_bytes();
     msg.extend_from_slice(body);
     stream.write_all(&msg)?;
@@ -159,8 +159,8 @@ fn https_request(
     let conn = rustls::ClientConnection::new(Arc::new(config), server_name)
         .map_err(|e| OafError::Net(format!("TLS handshake setup failed: {e}")))?;
     let sock = TcpStream::connect((host.as_str(), port))?;
-    sock.set_read_timeout(Some(Duration::from_secs(30)))?;
-    let _ = sock.set_write_timeout(Some(Duration::from_secs(30)));
+    sock.set_read_timeout(Some(Duration::from_secs(300)))?;
+    let _ = sock.set_write_timeout(Some(Duration::from_secs(300)));
     let mut tls = rustls::StreamOwned::new(conn, sock);
 
     let mut msg = head_string(method, &path, &host, body.len(), headers).into_bytes();

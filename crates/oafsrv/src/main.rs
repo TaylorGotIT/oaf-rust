@@ -72,6 +72,7 @@ fn route(store: &Mutex<Store>, req: http::Request) -> http::Response {
         ("GET", "/v1/icons") => icons_get(&store),
         ("POST", "/v1/icons") => icons_set(&store, &req.body),
         ("POST", "/v1/icons/delete") => icons_delete(&store, &req.body),
+        ("POST", "/v1/icons/ai") => icons_ai(&store),
         ("GET", "/v1/apps") => apps(&store),
         ("POST", "/v1/apps") => upsert_app(&store, &req.body),
         ("POST", "/v1/apps/delete") => delete_app(&store, &req.body),
@@ -160,6 +161,35 @@ fn icons_delete(store: &Store, body: &[u8]) -> http::Response {
         Ok(()) => ok(json!({ "ok": true })),
         Err(e) => err(500, &format!("{e}")),
     }
+}
+
+fn icons_ai(store: &Store) -> http::Response {
+    let names = match store.apps_without_icon() {
+        Ok(n) => n,
+        Err(e) => return err(500, &format!("{e}")),
+    };
+    if names.is_empty() {
+        return ok(json!({ "ok": true, "generated": 0 }));
+    }
+    let ai = match store.ai_config() {
+        Some(a) => a,
+        None => return err(400, "AI is not configured (set OAFSRV_AI_KEY)"),
+    };
+    let mut generated = 0usize;
+    // Chunk only to bound the model context; still one call per chunk.
+    for chunk in names.chunks(25) {
+        match ai.gen_icons_batch(chunk) {
+            Ok(pairs) => {
+                let map: std::collections::BTreeMap<String, String> = pairs.into_iter().collect();
+                generated += map.len();
+                if let Err(e) = store.set_icons_ai(&map) {
+                    return err(500, &format!("{e}"));
+                }
+            }
+            Err(e) => return err(500, &format!("{e}")),
+        }
+    }
+    ok(json!({ "ok": true, "generated": generated }))
 }
 
 fn apps(store: &Store) -> http::Response {

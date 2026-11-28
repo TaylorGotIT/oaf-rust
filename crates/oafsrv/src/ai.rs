@@ -61,6 +61,17 @@ struct BatchReply {
     items: Vec<BatchItem>,
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct IconItem {
+    n: String,
+    s: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct IconReply {
+    icons: Vec<IconItem>,
+}
+
 impl AiConfig {
     /// Build from the environment; returns `None` when no key is configured.
     pub fn from_env() -> Option<Self> {
@@ -150,6 +161,30 @@ impl AiConfig {
         }
         eprintln!("oafsrv: AI batch raw content: {content}");
         Err(anyhow!("LLM JSON parse failed (batch)"))
+    }
+
+    /// Generate a minimal SVG logo for each app name in **one** model call.
+    ///
+    /// Token-minimal by design: the input is just the bare name list, the
+    /// output uses single-letter keys (`n` name / `s` svg), and each SVG is a
+    /// single flat path with a brand colour — approximating the real logo.
+    pub fn gen_icons_batch(&self, names: &[String]) -> Result<Vec<(String, String)>> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let list = names.join("\n");
+        let prompt = format!(
+            "{list}\n\n\
+             For each name make a minimal SVG resembling its real logo: one flat \
+             single-colour path, brand colour, viewBox 0 0 24 24, no text, no gradients. \
+             Output ONLY JSON: {{\"icons\":[{{\"n\":\"Name\",\"s\":\"<svg viewBox=\\\"0 0 24 24\\\"><path fill=\\\"#hex\\\" d=\\\"...\\\"/></svg>\"}}]}}"
+        );
+        let content = self.chat(&prompt)?;
+        let c = strip_code_fence(&content);
+        let json = extract_first_json_value(c).unwrap_or(c);
+        let reply: IconReply = serde_json::from_str(json)
+            .map_err(|e| anyhow!("LLM JSON parse failed (icons): {e}"))?;
+        Ok(reply.icons.into_iter().map(|i| (i.n, i.s)).collect())
     }
 }
 

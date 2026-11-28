@@ -204,17 +204,21 @@ impl Store {
         Ok(())
     }
 
-    /// Icons: build-time generated set (`icons.json`) overlaid with the manual
-    /// overrides stored in the data dir (manual wins).
+    /// Icons merged in priority order (highest wins):
+    ///   manual overrides > AI-generated > build-time generated
     pub fn icons(&self) -> BTreeMap<String, String> {
         let mut map: BTreeMap<String, String> =
             serde_json::from_str(include_str!("icons.json")).unwrap_or_default();
-        if let Ok(text) = fs::read_to_string(self.icons_override_path()) {
-            if let Ok(over) = serde_json::from_str::<BTreeMap<String, String>>(&text) {
-                map.extend(over);
-            }
-        }
+        map.extend(self.load_icon_file("icons_ai.json"));
+        map.extend(self.load_icon_overrides());
         map
+    }
+
+    fn load_icon_file(&self, name: &str) -> BTreeMap<String, String> {
+        fs::read_to_string(self.dir.join(name))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default()
     }
 
     /// Add or replace the manual icon for one app.
@@ -244,10 +248,39 @@ impl Store {
     }
 
     fn load_icon_overrides(&self) -> BTreeMap<String, String> {
-        fs::read_to_string(self.icons_override_path())
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
+        self.load_icon_file("icon_overrides.json")
+    }
+
+    /// App names that have no icon in any layer yet.
+    pub fn apps_without_icon(&self) -> Result<Vec<String>> {
+        let icons = self.icons();
+        let mut out = Vec::new();
+        for a in self.list_apps()? {
+            let lower = a.name.to_lowercase();
+            let has = icons.keys().any(|k| {
+                let kk = k.to_lowercase();
+                kk == lower || lower.contains(&kk) || kk.contains(&lower)
+            });
+            if !has {
+                out.push(a.name);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Merge a batch of AI-generated icons into `icons_ai.json`.
+    pub fn set_icons_ai(&self, map: &BTreeMap<String, String>) -> Result<()> {
+        let mut cur = self.load_icon_file("icons_ai.json");
+        cur.extend(map.clone());
+        fs::write(
+            self.dir.join("icons_ai.json"),
+            serde_json::to_string_pretty(&cur)?,
+        )?;
+        Ok(())
+    }
+
+    pub fn ai_config(&self) -> Option<&AiConfig> {
+        self.ai.as_ref()
     }
 
     /// Append a report and merge its flows into the candidate set.
