@@ -581,6 +581,30 @@ async function loadSyncs() {
   }
 }
 
+/* 拖动选择：在表格行上按住鼠标拖过，批量勾选/取消经过的行 */
+let dragSelect = null;
+
+document.addEventListener('mousedown', (e) => {
+  const tr = e.target.closest('tbody tr');
+  if (!tr || e.target.closest('input, button, a, textarea, select')) return;
+  const cb = tr.querySelector('input.sel-review, input.sel-app');
+  if (!cb) return;
+  dragSelect = { cls: cb.classList.contains('sel-review') ? 'sel-review' : 'sel-app', on: !cb.checked };
+  cb.checked = dragSelect.on;
+  e.preventDefault();
+});
+
+document.addEventListener('mousemove', (e) => {
+  if (!dragSelect) return;
+  const el = document.elementFromPoint(e.clientX, e.clientY);
+  const tr = el && el.closest ? el.closest('tbody tr') : null;
+  if (!tr) return;
+  const cb = tr.querySelector('input.' + dragSelect.cls);
+  if (cb) cb.checked = dragSelect.on;
+});
+
+document.addEventListener('mouseup', () => { dragSelect = null; });
+
 load();
 </script>
 </body>
