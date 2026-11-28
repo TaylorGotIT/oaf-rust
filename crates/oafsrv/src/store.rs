@@ -341,9 +341,10 @@ impl Store {
         Ok(v)
     }
 
-    /// Approve a candidate, appending one signature line to `pending.txt`.
+    /// Approve a candidate, appending one signature line to `pending.txt`
+    /// and removing the candidate from the review queue.
     pub fn approve(&self, req: &ApproveReq) -> Result<()> {
-        let map = self.load_candidates()?;
+        let mut map = self.load_candidates()?;
         if !map.contains_key(&req.id) {
             bail!("no such candidate id: {}", req.id);
         }
@@ -361,6 +362,8 @@ impl Store {
             .append(true)
             .open(self.dir.join("pending.txt"))?;
         f.write_all(line.as_bytes())?;
+        map.remove(&req.id);
+        self.save_candidates(&map)?;
         Ok(())
     }
 
