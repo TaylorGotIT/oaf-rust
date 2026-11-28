@@ -65,6 +65,9 @@ pub struct RecordConfig {
     /// Rotate `records.jsonl` once it grows past this many bytes
     /// (0 disables rotation). Default 10 MiB.
     pub max_file_bytes: u64,
+    /// Bucket width of the traffic index in seconds (default 600 = 10 min;
+    /// 0 disables the index).
+    pub index_interval_secs: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -131,6 +134,7 @@ impl Default for RecordConfig {
             history_data_size: 10,
             data_path: default_data_dir().to_string_lossy().into_owned(),
             max_file_bytes: 10 * 1024 * 1024,
+            index_interval_secs: 600,
         }
     }
 }

@@ -309,15 +309,64 @@ enum RecordSub {
         app: Option<String>,
         #[arg(long)]
         mac: Option<String>,
+        /// Only records at/after this unix timestamp.
         #[arg(long)]
         since: Option<u64>,
+        /// Only records at/before this unix timestamp.
+        #[arg(long)]
+        until: Option<u64>,
+        /// Shortcut: start at now - N days.
+        #[arg(long)]
+        days: Option<u64>,
+        /// Shortcut: start at now - N hours.
+        #[arg(long)]
+        hours: Option<u64>,
     },
     /// Aggregate statistics over all records.
-    Stats,
+    Stats {
+        #[arg(long)]
+        since: Option<u64>,
+        #[arg(long)]
+        until: Option<u64>,
+        #[arg(long)]
+        days: Option<u64>,
+        #[arg(long)]
+        hours: Option<u64>,
+    },
     /// Per-app traffic table (recognised applications, largest first).
-    Apps,
+    Apps {
+        #[arg(long)]
+        since: Option<u64>,
+        #[arg(long)]
+        until: Option<u64>,
+        #[arg(long)]
+        days: Option<u64>,
+        #[arg(long)]
+        hours: Option<u64>,
+    },
     /// Delete all records.
     Clear,
+}
+
+/// Resolve a `--since/--until/--days/--hours` window into `(since, until)`.
+fn record_window(
+    since: Option<u64>,
+    until: Option<u64>,
+    days: Option<u64>,
+    hours: Option<u64>,
+) -> (u64, u64) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut start = since.unwrap_or(0);
+    if let Some(d) = days {
+        start = now.saturating_sub(d.saturating_mul(86_400));
+    }
+    if let Some(h) = hours {
+        start = now.saturating_sub(h.saturating_mul(3_600));
+    }
+    (start, until.unwrap_or(0))
 }
 
 #[derive(clap::Args)]
@@ -955,25 +1004,44 @@ fn cmd_record(cli: &Cli, cmd: &RecordSub) -> anyhow::Result<()> {
     let cfg = load_config(cli)?;
     let store = RecordStore::new(cfg.record.data_path.clone());
     match cmd {
-        RecordSub::List { app, mac, since } => {
-            let mut records = store.read_all()?;
+        RecordSub::List {
+            app,
+            mac,
+            since,
+            until,
+            days,
+            hours,
+        } => {
+            let (s, u) = record_window(*since, *until, *days, *hours);
+            let mut records = store.read_range(s, u)?;
             if let Some(a) = app {
                 records.retain(|r| r.app_name.eq_ignore_ascii_case(a));
             }
             if let Some(m) = mac {
                 records.retain(|r| r.src_mac.eq_ignore_ascii_case(m));
             }
-            if let Some(s) = since {
-                records.retain(|r| r.timestamp >= *s);
-            }
             print(cli, &serde_json::to_value(&records)?);
         }
-        RecordSub::Stats => {
-            let stats = store.stats()?;
+        RecordSub::Stats {
+            since,
+            until,
+            days,
+            hours,
+        } => {
+            let (s, u) = record_window(*since, *until, *days, *hours);
+            let records = store.read_range(s, u)?;
+            let stats = oaf_core::record::compute_stats(&records);
             print(cli, &serde_json::to_value(&stats)?);
         }
-        RecordSub::Apps => {
-            let stats = store.stats()?;
+        RecordSub::Apps {
+            since,
+            until,
+            days,
+            hours,
+        } => {
+            let (s, u) = record_window(*since, *until, *days, *hours);
+            let records = store.read_range(s, u)?;
+            let stats = oaf_core::record::compute_stats(&records);
             let mut rows = stats.by_app.clone();
             rows.sort_by_key(|r| std::cmp::Reverse(r.bytes));
             println!(

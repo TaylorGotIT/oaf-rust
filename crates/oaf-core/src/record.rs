@@ -188,6 +188,14 @@ impl RecordStore {
         Ok(out)
     }
 
+    /// Read records with `timestamp >= since` and (when `until > 0`)
+    /// `timestamp <= until`.
+    pub fn read_range(&self, since: u64, until: u64) -> Result<Vec<FlowRecord>> {
+        let mut out = self.read_all()?;
+        out.retain(|r| r.timestamp >= since && (until == 0 || r.timestamp <= until));
+        Ok(out)
+    }
+
     pub fn clear(&self) -> Result<()> {
         for p in self.rotated_files() {
             let _ = fs::remove_file(p);
