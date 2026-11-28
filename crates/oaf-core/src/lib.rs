@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: MIT
+//! oaf-core: the cross-platform engine for OAF-Rust.
+//!
+//! A pure-Rust library implementing DPI-based application identification
+//! (feature database, signature matcher), policy rules, and flow records,
+//! plus a dependency-free packet/pcap parser. It has no OpenWrt/UCI/kernel-
+//! module dependencies and is driven by the `oafctl` command-line front end.
+
+pub mod config;
+pub mod error;
+pub mod feature;
+pub mod matcher;
+pub mod model;
+pub mod packet;
+pub mod pcap;
+pub mod record;
+pub mod rule;
+
+pub use error::{OafError, Result};

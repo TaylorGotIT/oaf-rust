@@ -1,0 +1,1087 @@
+// SPDX-License-Identifier: MIT
+//! oafctl: OAF-Rust command-line front end.
+//!
+//! A pure command-line interface for DPI-based application filtering. All
+//! management, feature-database, rule, and analysis operations are driven
+//! from the command line; there is no web UI and no OpenWrt/UCI dependency.
+
+mod output;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use clap::{Parser, Subcommand};
+use serde_json::{json, Value};
+
+use oaf_core::config::{default_config_path, normalize_mac, Config};
+use oaf_core::feature::crypto::{decrypt_feature_file, encrypt_feature_file};
+use oaf_core::feature::db::FeatureDb;
+use oaf_core::feature::format::parse_feature_text;
+use oaf_core::matcher::MatchContext;
+use oaf_core::model::App;
+use oaf_core::pcap::PcapReader;
+use oaf_core::record::{compute_stats, FlowRecord, RecordStore};
+use oaf_core::rule::{app_verdict, Verdict};
+
+use output::{render, OutputFormat};
+
+#[derive(Parser)]
+#[command(
+    name = "oafctl",
+    version,
+    about = "OAF-Rust: DPI-based application filtering from the command line"
+)]
+struct Cli {
+    /// Configuration file path (default: platform config dir).
+    #[arg(short = 'c', long, global = true, value_name = "PATH")]
+    config: Option<PathBuf>,
+
+    /// Feature database path (default: <config-dir>/feature.bin).
+    #[arg(short = 'd', long, global = true, value_name = "PATH")]
+    db: Option<PathBuf>,
+
+    /// Output format.
+    #[arg(long, global = true, value_enum, default_value = "table")]
+    output: OutputFormat,
+
+    /// Disable colored/ANSI output.
+    #[arg(long, global = true)]
+    no_color: bool,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Get or set configuration.
+    Config(ConfigCmd),
+    /// Feature database and application signatures.
+    Feature(FeatureCmd),
+    /// Application filter rules.
+    App(AppCmd),
+    /// MAC address filter and device management.
+    Mac(MacCmd),
+    /// User/device management.
+    User(UserCmd),
+    /// Domain whitelist.
+    Whitelist(WhitelistCmd),
+    /// Flow records and statistics.
+    Record(RecordCmd),
+    /// Show engine/configuration/statistics summary.
+    Status,
+    /// Validate the environment and dependencies.
+    Selfcheck,
+    /// Offline pcap analysis (match + enforce + statistics).
+    Analyze(AnalyzeCmd),
+    /// Run the engine (offline pcap replay; live NFQUEUE engine requires Linux).
+    Run(RunCmd),
+}
+
+#[derive(clap::Args)]
+struct ConfigCmd {
+    #[command(subcommand)]
+    cmd: ConfigSub,
+}
+
+#[derive(Subcommand)]
+enum ConfigSub {
+    /// Show the full configuration.
+    Show,
+    /// Read one field (dot path, e.g. `appfilter.enable`).
+    Get { key: String },
+    /// Set one field from a JSON literal or string.
+    Set { key: String, value: String },
+}
+
+#[derive(clap::Args)]
+struct FeatureCmd {
+    #[command(subcommand)]
+    cmd: FeatureSub,
+}
+
+#[derive(Subcommand)]
+enum FeatureSub {
+    /// List applications.
+    List {
+        #[arg(long)]
+        class: Option<u32>,
+        #[arg(long)]
+        search: Option<String>,
+    },
+    /// Show one application by id or name.
+    Show { id_or_name: String },
+    /// Decrypt an encrypted feature.bin to plaintext.
+    Decrypt {
+        #[arg(short, long, value_name = "FILE")]
+        input: PathBuf,
+        #[arg(short, long, value_name = "FILE")]
+        out: PathBuf,
+    },
+    /// Encrypt a plaintext signature file to feature.bin format.
+    Encrypt {
+        #[arg(long, value_name = "FILE")]
+        input: PathBuf,
+        #[arg(long, value_name = "FILE")]
+        out: PathBuf,
+        #[arg(long, value_name = "HEX")]
+        nonce: Option<String>,
+    },
+    /// Validate a plaintext or encrypted feature database.
+    Validate { file: PathBuf },
+    /// Import a plaintext signature file into the active feature.bin.
+    Import { file: PathBuf },
+    /// Export the active feature database to plaintext.
+    Export {
+        #[arg(short, long, value_name = "FILE")]
+        out: Option<PathBuf>,
+    },
+    /// Download, validate and atomically apply a feature database.
+    Update {
+        #[arg(long, value_name = "URL")]
+        url: String,
+    },
+    /// Manage custom application signatures.
+    Custom(CustomCmd),
+    /// Test the matcher against a pcap capture.
+    Test {
+        #[arg(long, value_name = "FILE")]
+        pcap: PathBuf,
+        #[arg(long)]
+        top: Option<usize>,
+    },
+}
+
+#[derive(clap::Args)]
+struct CustomCmd {
+    #[command(subcommand)]
+    cmd: CustomSub,
+}
+
+#[derive(Subcommand)]
+enum CustomSub {
+    /// List custom application signatures.
+    List,
+    /// Add a custom application (features like `tcp;;443;example.com;;`).
+    Add {
+        class_id: u32,
+        name: String,
+        #[arg(required = true, value_name = "FEATURE")]
+        features: Vec<String>,
+    },
+    /// Remove a custom application by appid.
+    Remove { appid: u32 },
+}
+
+#[derive(clap::Args)]
+struct AppCmd {
+    #[command(subcommand)]
+    cmd: AppSub,
+}
+
+#[derive(Subcommand)]
+enum AppSub {
+    /// Enable application filtering.
+    Enable,
+    /// Disable application filtering.
+    Disable,
+    /// List application filter rules.
+    List,
+    /// Block applications (by id or name).
+    Block { apps: Vec<String> },
+    /// Unblock applications (by id or name).
+    Unblock { apps: Vec<String> },
+    /// Block an entire application class.
+    BlockClass { classes: Vec<u32> },
+    /// Unblock an application class.
+    UnblockClass { classes: Vec<u32> },
+}
+
+#[derive(clap::Args)]
+struct MacCmd {
+    #[command(subcommand)]
+    cmd: MacSub,
+}
+
+#[derive(Subcommand)]
+enum MacSub {
+    /// List known devices and blocked MACs.
+    List,
+    /// Add/update a device.
+    Add {
+        mac: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        user_id: Option<String>,
+    },
+    /// Remove a device.
+    Remove { mac: String },
+    /// Block a MAC address.
+    Block { mac: String },
+    /// Unblock a MAC address.
+    Unblock { mac: String },
+}
+
+#[derive(clap::Args)]
+struct UserCmd {
+    #[command(subcommand)]
+    cmd: UserSub,
+}
+
+#[derive(Subcommand)]
+enum UserSub {
+    /// List users/devices.
+    List,
+    /// Add a user/device.
+    Add {
+        mac: String,
+        name: String,
+        #[arg(long)]
+        user_id: Option<String>,
+    },
+    /// Remove a user/device.
+    Remove { mac: String },
+    /// Show one device.
+    Show { mac: String },
+    /// Bind a name to a MAC (alias of add).
+    Bind { mac: String, name: String },
+}
+
+#[derive(clap::Args)]
+struct WhitelistCmd {
+    #[command(subcommand)]
+    cmd: WhitelistSub,
+}
+
+#[derive(Subcommand)]
+enum WhitelistSub {
+    List,
+    Add { domain: String },
+    Remove { domain: String },
+    Clear,
+}
+
+#[derive(clap::Args)]
+struct RecordCmd {
+    #[command(subcommand)]
+    cmd: RecordSub,
+}
+
+#[derive(Subcommand)]
+enum RecordSub {
+    /// List flow records.
+    List {
+        #[arg(long)]
+        app: Option<String>,
+        #[arg(long)]
+        mac: Option<String>,
+        #[arg(long)]
+        since: Option<u64>,
+    },
+    /// Aggregate statistics over all records.
+    Stats,
+    /// Delete all records.
+    Clear,
+}
+
+#[derive(clap::Args)]
+struct AnalyzeCmd {
+    #[arg(long, value_name = "FILE")]
+    pcap: PathBuf,
+    #[arg(long)]
+    top: Option<usize>,
+    /// Append classified flows to the record store.
+    #[arg(long)]
+    write: bool,
+}
+
+#[derive(clap::Args)]
+struct RunCmd {
+    /// Replay a pcap capture through the engine (offline mode).
+    #[arg(long, value_name = "FILE")]
+    pcap: Option<PathBuf>,
+}
+
+fn main() {
+    let cli = Cli::parse();
+    if let Err(e) = run(&cli) {
+        eprintln!("error: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run(cli: &Cli) -> anyhow::Result<()> {
+    match &cli.command {
+        Commands::Config(c) => cmd_config(cli, &c.cmd),
+        Commands::Feature(f) => cmd_feature(cli, &f.cmd),
+        Commands::App(a) => cmd_app(cli, &a.cmd),
+        Commands::Mac(m) => cmd_mac(cli, &m.cmd),
+        Commands::User(u) => cmd_user(cli, &u.cmd),
+        Commands::Whitelist(w) => cmd_whitelist(cli, &w.cmd),
+        Commands::Record(r) => cmd_record(cli, &r.cmd),
+        Commands::Status => cmd_status(cli),
+        Commands::Selfcheck => cmd_selfcheck(cli),
+        Commands::Analyze(a) => cmd_analyze(cli, a),
+        Commands::Run(r) => cmd_run(cli, r),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Paths and shared helpers
+// ---------------------------------------------------------------------------
+
+fn config_path(cli: &Cli) -> PathBuf {
+    cli.config.clone().unwrap_or_else(default_config_path)
+}
+
+fn config_dir(cli: &Cli) -> PathBuf {
+    config_path(cli)
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn feature_bin_path(cli: &Cli) -> PathBuf {
+    cli.db
+        .clone()
+        .unwrap_or_else(|| config_dir(cli).join("feature.bin"))
+}
+
+fn custom_feature_path(cli: &Cli) -> PathBuf {
+    config_dir(cli).join("custom_feature.cfg")
+}
+
+fn load_config(cli: &Cli) -> anyhow::Result<Config> {
+    Ok(Config::load(&config_path(cli))?)
+}
+
+fn save_config(cli: &Cli, cfg: &Config) -> anyhow::Result<()> {
+    cfg.save(&config_path(cli))?;
+    Ok(())
+}
+
+fn empty_db() -> FeatureDb {
+    FeatureDb {
+        version: "(none)".into(),
+        ..Default::default()
+    }
+}
+
+fn load_base_db(cli: &Cli) -> anyhow::Result<FeatureDb> {
+    let path = feature_bin_path(cli);
+    if !path.exists() {
+        return Ok(empty_db());
+    }
+    let bytes = fs::read(&path)?;
+    if bytes.starts_with(b"OAF1") {
+        Ok(FeatureDb::from_encrypted(&bytes)?)
+    } else {
+        Ok(FeatureDb::from_plaintext(&bytes)?)
+    }
+}
+
+fn load_custom_db(cli: &Cli) -> anyhow::Result<FeatureDb> {
+    let path = custom_feature_path(cli);
+    if !path.exists() {
+        return Ok(FeatureDb {
+            version: "custom".into(),
+            ..Default::default()
+        });
+    }
+    let text = fs::read_to_string(&path)?;
+    if text.contains("version ") {
+        Ok(FeatureDb::parse(&text)?)
+    } else {
+        Ok(FeatureDb::parse(&format!("version custom\n{text}"))?)
+    }
+}
+
+fn save_custom_db(cli: &Cli, db: &FeatureDb) -> anyhow::Result<()> {
+    let path = custom_feature_path(cli);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&path, db.to_plaintext()?)?;
+    Ok(())
+}
+
+fn load_combined_db(cli: &Cli) -> anyhow::Result<FeatureDb> {
+    let mut base = load_base_db(cli)?;
+    let custom = load_custom_db(cli)?;
+    base.apps.extend(custom.apps);
+    for (k, v) in custom.class_names {
+        base.class_names.entry(k).or_insert(v);
+    }
+    Ok(base)
+}
+
+fn resolve_appid(db: &FeatureDb, s: &str) -> anyhow::Result<u32> {
+    if let Ok(id) = s.parse::<u32>() {
+        return Ok(id);
+    }
+    db.find_by_name(s)
+        .map(|a| a.appid)
+        .ok_or_else(|| anyhow::anyhow!("no such application: {s}"))
+}
+
+fn random_nonce() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x5eed_5eed_5eed_5eed)
+}
+
+fn parse_nonce(s: &str) -> anyhow::Result<u64> {
+    let s = s.trim().trim_start_matches("0x");
+    u64::from_str_radix(s, 16).map_err(|_| anyhow::anyhow!("invalid nonce (hex): {s}"))
+}
+
+fn print(cli: &Cli, value: &Value) {
+    println!("{}", render(value, cli.output));
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------
+
+fn cmd_config(cli: &Cli, cmd: &ConfigSub) -> anyhow::Result<()> {
+    match cmd {
+        ConfigSub::Show => {
+            let cfg = load_config(cli)?;
+            print(cli, &serde_json::to_value(&cfg)?);
+        }
+        ConfigSub::Get { key } => {
+            let cfg = load_config(cli)?;
+            print(cli, &cfg.get(key)?);
+        }
+        ConfigSub::Set { key, value } => {
+            let mut cfg = load_config(cli)?;
+            cfg.set(key, value)?;
+            save_config(cli, &cfg)?;
+            println!("set {key} = {value}");
+        }
+    }
+    Ok(())
+}
+
+fn cmd_feature(cli: &Cli, cmd: &FeatureSub) -> anyhow::Result<()> {
+    match cmd {
+        FeatureSub::List { class, search } => {
+            let db = load_combined_db(cli)?;
+            let apps = db.list(*class, search.as_deref());
+            let items: Vec<Value> = apps
+                .iter()
+                .map(|a| {
+                    json!({
+                        "appid": a.appid,
+                        "name": a.name,
+                        "class_id": a.class_id,
+                        "class": db.class_name(a.class_id).unwrap_or(""),
+                        "features": a.features.len(),
+                    })
+                })
+                .collect();
+            print(cli, &Value::Array(items));
+        }
+        FeatureSub::Show { id_or_name } => {
+            let db = load_combined_db(cli)?;
+            let appid = resolve_appid(&db, id_or_name)?;
+            let app = db
+                .find_by_id(appid)
+                .ok_or_else(|| anyhow::anyhow!("no such application: {id_or_name}"))?;
+            let features: Vec<Value> = app
+                .features
+                .iter()
+                .map(|f| {
+                    json!({
+                        "protocol": f.protocol.to_string(),
+                        "dest_port": f.dest_port.map(|p| p.to_string()).unwrap_or_default(),
+                        "domain": f.domain.clone().unwrap_or_default(),
+                        "uri": f.uri.clone().unwrap_or_default(),
+                        "payload": oaf_core::feature::format::payload_to_text(&f.payloads),
+                    })
+                })
+                .collect();
+            print(
+                cli,
+                &json!({
+                    "appid": app.appid,
+                    "name": app.name,
+                    "class_id": app.class_id,
+                    "class": db.class_name(app.class_id).unwrap_or(""),
+                    "features": features,
+                }),
+            );
+        }
+        FeatureSub::Decrypt { input, out } => {
+            let bytes = fs::read(input)?;
+            let plain = decrypt_feature_file(&bytes)?;
+            fs::write(out, &plain)?;
+            println!("decrypted {} bytes -> {}", plain.len(), out.display());
+        }
+        FeatureSub::Encrypt { input, out, nonce } => {
+            let plain = fs::read(input)?;
+            let nonce = match nonce {
+                Some(s) => parse_nonce(s)?,
+                None => random_nonce(),
+            };
+            let enc = encrypt_feature_file(&plain, nonce);
+            fs::write(out, &enc)?;
+            println!("encrypted {} bytes -> {}", plain.len(), out.display());
+        }
+        FeatureSub::Validate { file } => {
+            let bytes = fs::read(file)?;
+            let db = if bytes.starts_with(b"OAF1") {
+                FeatureDb::from_encrypted(&bytes)?
+            } else {
+                FeatureDb::from_plaintext(&bytes)?
+            };
+            print(
+                cli,
+                &json!({
+                    "valid": true,
+                    "version": db.version,
+                    "apps": db.app_count(),
+                    "classes": db.classes().len(),
+                }),
+            );
+        }
+        FeatureSub::Import { file } => {
+            let plain = fs::read(file)?;
+            let db = FeatureDb::from_plaintext(&plain)?;
+            let nonce = random_nonce();
+            let enc = encrypt_feature_file(&plain, nonce);
+            install_feature_bin(cli, &enc)?;
+            println!(
+                "imported feature db {} ({} apps) -> {}",
+                db.version,
+                db.app_count(),
+                feature_bin_path(cli).display()
+            );
+        }
+        FeatureSub::Export { out } => {
+            let db = load_base_db(cli)?;
+            let plain = db.to_plaintext()?;
+            match out {
+                Some(path) => fs::write(path, &plain)?,
+                None => println!("{plain}"),
+            }
+        }
+        FeatureSub::Update { url } => {
+            let resp = download(url)?;
+            let db = if resp.starts_with(b"OAF1") {
+                FeatureDb::from_encrypted(&resp)?
+            } else {
+                FeatureDb::from_plaintext(&resp)?
+            };
+            install_feature_bin(cli, &resp)?;
+            println!(
+                "updated feature db to {} ({} apps)",
+                db.version,
+                db.app_count()
+            );
+        }
+        FeatureSub::Custom(c) => cmd_custom(cli, &c.cmd)?,
+        FeatureSub::Test { pcap, top } => {
+            let db = load_combined_db(cli)?;
+            let mut flows = classify_pcap(pcap, &db)?;
+            if let Some(n) = top {
+                flows.truncate(*n);
+            }
+            print(cli, &Value::Array(flows));
+        }
+    }
+    Ok(())
+}
+
+fn cmd_custom(cli: &Cli, cmd: &CustomSub) -> anyhow::Result<()> {
+    match cmd {
+        CustomSub::List => {
+            let db = load_custom_db(cli)?;
+            let items: Vec<Value> = db
+                .apps
+                .iter()
+                .map(|a| json!({ "appid": a.appid, "name": a.name, "class_id": a.class_id, "features": a.features.len() }))
+                .collect();
+            print(cli, &Value::Array(items));
+        }
+        CustomSub::Add {
+            class_id,
+            name,
+            features,
+        } => {
+            if *class_id == 0 {
+                anyhow::bail!("class_id must be >= 1");
+            }
+            let mut feats = Vec::new();
+            for f in features {
+                feats.push(parse_feature_text(f)?);
+            }
+            let mut db = load_custom_db(cli)?;
+            let appid = db
+                .apps
+                .iter()
+                .map(|a| a.appid)
+                .max()
+                .map_or(90000, |m| m + 1);
+            db.apps.push(App {
+                appid,
+                name: name.to_string(),
+                class_id: *class_id,
+                features: feats,
+            });
+            db.apps.sort_by_key(|a| a.appid);
+            save_custom_db(cli, &db)?;
+            println!("added custom app {appid} ({name}) in class {class_id}");
+        }
+        CustomSub::Remove { appid } => {
+            let mut db = load_custom_db(cli)?;
+            let before = db.apps.len();
+            db.apps.retain(|a| a.appid != *appid);
+            if db.apps.len() == before {
+                anyhow::bail!("no custom app with appid {appid}");
+            }
+            save_custom_db(cli, &db)?;
+            println!("removed custom app {appid}");
+        }
+    }
+    Ok(())
+}
+
+fn cmd_app(cli: &Cli, cmd: &AppSub) -> anyhow::Result<()> {
+    match cmd {
+        AppSub::Enable | AppSub::Disable => {
+            let mut cfg = load_config(cli)?;
+            cfg.appfilter.enable = matches!(cmd, AppSub::Enable);
+            save_config(cli, &cfg)?;
+            println!("appfilter enable = {}", cfg.appfilter.enable);
+        }
+        AppSub::List => {
+            let cfg = load_config(cli)?;
+            let db = load_combined_db(cli)?;
+            let blocked: Vec<Value> = cfg
+                .appfilter
+                .blocked_apps
+                .iter()
+                .map(|id| {
+                    let app = db.find_by_id(*id);
+                    json!({
+                        "appid": id,
+                        "name": app.map(|a| a.name.as_str()).unwrap_or("?"),
+                    })
+                })
+                .collect();
+            let classes: Vec<Value> = cfg
+                .appfilter
+                .blocked_classes
+                .iter()
+                .map(|c| json!({ "class_id": c, "class": db.class_name(*c).unwrap_or("") }))
+                .collect();
+            print(
+                cli,
+                &json!({ "enable": cfg.appfilter.enable, "blocked_apps": blocked, "blocked_classes": classes }),
+            );
+        }
+        AppSub::Block { apps } | AppSub::Unblock { apps } => {
+            let mut cfg = load_config(cli)?;
+            let db = load_combined_db(cli)?;
+            let block = matches!(cmd, AppSub::Block { .. });
+            for s in apps {
+                let id = resolve_appid(&db, s)?;
+                if block {
+                    cfg.block_app(id);
+                } else {
+                    cfg.unblock_app(id);
+                }
+            }
+            save_config(cli, &cfg)?;
+            println!(
+                "{} {} apps",
+                if block { "blocked" } else { "unblocked" },
+                apps.len()
+            );
+        }
+        AppSub::BlockClass { classes } | AppSub::UnblockClass { classes } => {
+            let mut cfg = load_config(cli)?;
+            let block = matches!(cmd, AppSub::BlockClass { .. });
+            for c in classes {
+                if block {
+                    cfg.block_class(*c);
+                } else {
+                    cfg.unblock_class(*c);
+                }
+            }
+            save_config(cli, &cfg)?;
+            println!(
+                "{} {} classes",
+                if block { "blocked" } else { "unblocked" },
+                classes.len()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cmd_mac(cli: &Cli, cmd: &MacSub) -> anyhow::Result<()> {
+    match cmd {
+        MacSub::List => {
+            let cfg = load_config(cli)?;
+            print(
+                cli,
+                &json!({ "devices": cfg.devices, "blocked_macs": cfg.macfilter.blocked_macs }),
+            );
+        }
+        MacSub::Add { mac, name, user_id } => {
+            let mut cfg = load_config(cli)?;
+            cfg.upsert_device(
+                mac,
+                name.as_deref().unwrap_or(""),
+                user_id.as_deref().unwrap_or(""),
+            );
+            save_config(cli, &cfg)?;
+            println!("added device {}", normalize_mac(mac));
+        }
+        MacSub::Remove { mac } => {
+            let mut cfg = load_config(cli)?;
+            if cfg.remove_device(mac) {
+                save_config(cli, &cfg)?;
+                println!("removed device {}", normalize_mac(mac));
+            } else {
+                anyhow::bail!("no device with mac {mac}");
+            }
+        }
+        MacSub::Block { mac } => {
+            let mut cfg = load_config(cli)?;
+            cfg.block_mac(mac);
+            save_config(cli, &cfg)?;
+            println!("blocked mac {}", normalize_mac(mac));
+        }
+        MacSub::Unblock { mac } => {
+            let mut cfg = load_config(cli)?;
+            cfg.unblock_mac(mac);
+            save_config(cli, &cfg)?;
+            println!("unblocked mac {}", normalize_mac(mac));
+        }
+    }
+    Ok(())
+}
+
+fn cmd_user(cli: &Cli, cmd: &UserSub) -> anyhow::Result<()> {
+    match cmd {
+        UserSub::List => {
+            let cfg = load_config(cli)?;
+            print(cli, &serde_json::to_value(&cfg.devices)?);
+        }
+        UserSub::Add { mac, name, user_id } => {
+            let mut cfg = load_config(cli)?;
+            cfg.upsert_device(mac, name, user_id.as_deref().unwrap_or(""));
+            save_config(cli, &cfg)?;
+            println!("added user {name} ({})", normalize_mac(mac));
+        }
+        UserSub::Bind { mac, name } => {
+            let mut cfg = load_config(cli)?;
+            cfg.upsert_device(mac, name, "");
+            save_config(cli, &cfg)?;
+            println!("bound {name} to {}", normalize_mac(mac));
+        }
+        UserSub::Remove { mac } => {
+            let mut cfg = load_config(cli)?;
+            if cfg.remove_device(mac) {
+                save_config(cli, &cfg)?;
+                println!("removed user {}", normalize_mac(mac));
+            } else {
+                anyhow::bail!("no user with mac {mac}");
+            }
+        }
+        UserSub::Show { mac } => {
+            let cfg = load_config(cli)?;
+            let mac_n = normalize_mac(mac);
+            match cfg.devices.iter().find(|d| d.mac == mac_n) {
+                Some(d) => print(cli, &serde_json::to_value(d)?),
+                None => anyhow::bail!("no user with mac {mac}"),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_whitelist(cli: &Cli, cmd: &WhitelistSub) -> anyhow::Result<()> {
+    match cmd {
+        WhitelistSub::List => {
+            let cfg = load_config(cli)?;
+            print(cli, &serde_json::to_value(&cfg.whitelist_domains)?);
+        }
+        WhitelistSub::Add { domain } => {
+            let mut cfg = load_config(cli)?;
+            cfg.add_whitelist_domain(domain);
+            save_config(cli, &cfg)?;
+            println!("whitelisted {domain}");
+        }
+        WhitelistSub::Remove { domain } => {
+            let mut cfg = load_config(cli)?;
+            cfg.remove_whitelist_domain(domain);
+            save_config(cli, &cfg)?;
+            println!("removed {domain} from whitelist");
+        }
+        WhitelistSub::Clear => {
+            let mut cfg = load_config(cli)?;
+            cfg.whitelist_domains.clear();
+            save_config(cli, &cfg)?;
+            println!("cleared whitelist");
+        }
+    }
+    Ok(())
+}
+
+fn cmd_record(cli: &Cli, cmd: &RecordSub) -> anyhow::Result<()> {
+    let cfg = load_config(cli)?;
+    let store = RecordStore::new(cfg.record.data_path.clone());
+    match cmd {
+        RecordSub::List { app, mac, since } => {
+            let mut records = store.read_all()?;
+            if let Some(a) = app {
+                records.retain(|r| r.app_name.eq_ignore_ascii_case(a));
+            }
+            if let Some(m) = mac {
+                records.retain(|r| r.src_mac.eq_ignore_ascii_case(m));
+            }
+            if let Some(s) = since {
+                records.retain(|r| r.timestamp >= *s);
+            }
+            print(cli, &serde_json::to_value(&records)?);
+        }
+        RecordSub::Stats => {
+            let stats = store.stats()?;
+            print(cli, &serde_json::to_value(&stats)?);
+        }
+        RecordSub::Clear => {
+            store.clear()?;
+            println!("cleared records");
+        }
+    }
+    Ok(())
+}
+
+fn cmd_status(cli: &Cli) -> anyhow::Result<()> {
+    let cfg = load_config(cli)?;
+    let db = load_combined_db(cli)?;
+    let stats = RecordStore::new(cfg.record.data_path.clone()).stats()?;
+    print(
+        cli,
+        &json!({
+            "config": config_path(cli).display().to_string(),
+            "feature_db": {
+                "path": feature_bin_path(cli).display().to_string(),
+                "version": db.version,
+                "apps": db.app_count(),
+                "classes": db.classes().len(),
+            },
+            "appfilter": { "enable": cfg.appfilter.enable, "blocked_apps": cfg.appfilter.blocked_apps.len(), "blocked_classes": cfg.appfilter.blocked_classes.len() },
+            "macfilter": { "enable": cfg.macfilter.enable, "blocked_macs": cfg.macfilter.blocked_macs.len() },
+            "devices": cfg.devices.len(),
+            "whitelist_domains": cfg.whitelist_domains.len(),
+            "records": stats.total_flows,
+        }),
+    );
+    Ok(())
+}
+
+fn cmd_selfcheck(cli: &Cli) -> anyhow::Result<()> {
+    let cfg = load_config(cli)?;
+    let db = load_base_db(cli)?;
+    let cfg_ok = load_config(cli).is_ok();
+    let db_ok = !db.version.is_empty() && db.version != "(none)";
+    let live_engine = cfg!(target_os = "linux");
+    print(
+        cli,
+        &json!({
+            "os": std::env::consts::OS,
+            "config_file": config_path(cli).display().to_string(),
+            "config_valid": cfg_ok,
+            "feature_db": feature_bin_path(cli).display().to_string(),
+            "feature_db_loaded": db_ok,
+            "feature_db_apps": db.app_count(),
+            "record_dir": cfg.record.data_path,
+            "live_engine_available": live_engine,
+            "note": if live_engine { "live NFQUEUE enforcement requires Linux + root + libnetfilter_queue" } else { "live engine unavailable on this platform; offline pcap analysis works" },
+        }),
+    );
+    Ok(())
+}
+
+fn cmd_analyze(cli: &Cli, a: &AnalyzeCmd) -> anyhow::Result<()> {
+    let cfg = load_config(cli)?;
+    let db = load_combined_db(cli)?;
+    let records = analyze_pcap(&a.pcap, &db, Some(&cfg))?;
+    if a.write {
+        let store = RecordStore::new(cfg.record.data_path.clone());
+        for r in &records {
+            store.append(r)?;
+        }
+    }
+    let stats = compute_stats(&records);
+    print(cli, &serde_json::to_value(&stats)?);
+    Ok(())
+}
+
+fn cmd_run(cli: &Cli, r: &RunCmd) -> anyhow::Result<()> {
+    match &r.pcap {
+        Some(pcap) => {
+            let cfg = load_config(cli)?;
+            let db = load_combined_db(cli)?;
+            let records = analyze_pcap(pcap, &db, Some(&cfg))?;
+            let stats = compute_stats(&records);
+            print(cli, &serde_json::to_value(&stats)?);
+        }
+        None => {
+            anyhow::bail!(
+                "live engine (NFQUEUE enforcement) requires Linux + root + libnetfilter_queue; \
+                 on this build use `oafctl run --pcap <file>` for offline replay, or \
+                 `oafctl analyze --pcap <file>`"
+            );
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Feature DB install + pcap analysis helpers
+// ---------------------------------------------------------------------------
+
+fn install_feature_bin(cli: &Cli, bytes: &[u8]) -> anyhow::Result<()> {
+    let target = feature_bin_path(cli);
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    // Back up the existing database, then atomically replace.
+    if target.exists() {
+        let backup = target.with_extension("bin.bak");
+        fs::copy(&target, &backup)?;
+    }
+    let tmp = target.with_extension("bin.tmp");
+    fs::write(&tmp, bytes)?;
+    fs::rename(&tmp, &target)?;
+    Ok(())
+}
+
+fn classify_pcap(path: &Path, db: &FeatureDb) -> anyhow::Result<Vec<Value>> {
+    let bytes = fs::read(path)?;
+    let mut reader = PcapReader::parse(&bytes)?;
+    let mut out = Vec::new();
+    while let Some(pkt) = reader.next_parsed()? {
+        let ctx = MatchContext {
+            protocol: pkt.protocol,
+            dest_port: Some(pkt.dst_port),
+            payload: &pkt.payload,
+            host: pkt.host.as_deref(),
+            uri: pkt.uri.as_deref(),
+        };
+        let app = db.match_app(&ctx);
+        out.push(json!({
+            "src_ip": pkt.src_ip,
+            "dst_ip": pkt.dst_ip,
+            "dst_port": pkt.dst_port,
+            "protocol": pkt.protocol.to_string(),
+            "host": pkt.host.unwrap_or_default(),
+            "appid": app.map(|a| a.appid).unwrap_or(0),
+            "app_name": app.map(|a| a.name.clone()).unwrap_or_else(|| "unknown".into()),
+            "bytes": pkt.payload.len(),
+        }));
+    }
+    Ok(out)
+}
+
+fn analyze_pcap(
+    path: &Path,
+    db: &FeatureDb,
+    cfg: Option<&Config>,
+) -> anyhow::Result<Vec<FlowRecord>> {
+    let bytes = fs::read(path)?;
+    let mut reader = PcapReader::parse(&bytes)?;
+    let mut records = Vec::new();
+    while let Some(pkt) = reader.next_parsed()? {
+        let ctx = MatchContext {
+            protocol: pkt.protocol,
+            dest_port: Some(pkt.dst_port),
+            payload: &pkt.payload,
+            host: pkt.host.as_deref(),
+            uri: pkt.uri.as_deref(),
+        };
+        let app = db.match_app(&ctx);
+        let blocked = cfg
+            .map(|c| matches!(app_verdict(c, app), Verdict::Block { .. }))
+            .unwrap_or(false);
+        records.push(FlowRecord {
+            timestamp: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+            src_mac: String::new(),
+            src_ip: pkt.src_ip,
+            dst_ip: pkt.dst_ip,
+            dst_port: pkt.dst_port,
+            protocol: pkt.protocol.to_string(),
+            appid: app.map(|a| a.appid).unwrap_or(0),
+            app_name: app
+                .map(|a| a.name.clone())
+                .unwrap_or_else(|| "unknown".into()),
+            bytes: pkt.payload.len() as u64,
+            blocked,
+        });
+    }
+    Ok(records)
+}
+
+/// Minimal plain-HTTP GET (no external HTTP client dependency).
+///
+/// Note: HTTPS is intentionally not implemented here to keep the dependency
+/// surface small; use `oafctl feature import <file>` after downloading a
+/// database out-of-band when HTTPS is required.
+fn download(url: &str) -> anyhow::Result<Vec<u8>> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    let (host, path) = if let Some(rest) = url.strip_prefix("http://") {
+        let (h, p) = rest.split_once('/').unwrap_or((rest, ""));
+        (h.to_string(), format!("/{}", p))
+    } else {
+        anyhow::bail!(
+            "only plain http:// URLs are supported by the built-in downloader; \
+             download the database out-of-band and use `oafctl feature import <file>`"
+        );
+    };
+
+    let host_port = if host.contains(':') {
+        host.clone()
+    } else {
+        format!("{host}:80")
+    };
+
+    let mut stream = TcpStream::connect(&host_port)?;
+    stream.set_read_timeout(Some(Duration::from_secs(20)))?;
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(20)));
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nUser-Agent: oafctl/0.1\r\n\r\n"
+    )?;
+
+    let mut reader = BufReader::new(stream);
+    let mut status = String::new();
+    reader.read_line(&mut status)?;
+    if !status.contains("200") {
+        anyhow::bail!("download failed: {}", status.trim());
+    }
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+    }
+    let mut body = Vec::new();
+    reader.read_to_end(&mut body)?;
+    Ok(body)
+}

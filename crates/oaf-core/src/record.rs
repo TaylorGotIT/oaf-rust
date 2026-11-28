@@ -1,0 +1,246 @@
+﻿// SPDX-License-Identifier: MIT
+//! Flow records and aggregate statistics, persisted as JSON Lines.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{OafError, Result};
+
+/// One classified flow record.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FlowRecord {
+    /// Unix timestamp in seconds.
+    pub timestamp: u64,
+    pub src_mac: String,
+    pub src_ip: String,
+    pub dst_ip: String,
+    pub dst_port: u16,
+    /// `"tcp"` or `"udp"`.
+    pub protocol: String,
+    pub appid: u32,
+    pub app_name: String,
+    pub bytes: u64,
+    pub blocked: bool,
+}
+
+impl FlowRecord {
+    pub fn now_timestamp() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+}
+
+/// Per-application aggregate statistic.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppStat {
+    pub appid: u32,
+    pub app_name: String,
+    pub flows: usize,
+    pub bytes: u64,
+    pub blocked_flows: usize,
+}
+
+/// Per-MAC aggregate statistic.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MacStat {
+    pub mac: String,
+    pub flows: usize,
+    pub bytes: u64,
+}
+
+/// Overall statistics.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct Stats {
+    pub total_flows: usize,
+    pub total_bytes: u64,
+    pub blocked_flows: usize,
+    pub by_app: Vec<AppStat>,
+    pub by_mac: Vec<MacStat>,
+}
+
+/// Append-only JSON-Lines record store rooted at a directory.
+#[derive(Debug, Clone)]
+pub struct RecordStore {
+    dir: PathBuf,
+}
+
+impl RecordStore {
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        RecordStore { dir: dir.into() }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    fn records_file(&self) -> PathBuf {
+        self.dir.join("records.jsonl")
+    }
+
+    pub fn append(&self, rec: &FlowRecord) -> Result<()> {
+        fs::create_dir_all(&self.dir)?;
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.records_file())?;
+        serde_json::to_writer(&mut f, rec).map_err(|e| OafError::Config(e.to_string()))?;
+        f.write_all(b"\n")?;
+        Ok(())
+    }
+
+    /// Read all records (oldest first).
+    pub fn read_all(&self) -> Result<Vec<FlowRecord>> {
+        let path = self.records_file();
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let file = File::open(path)?;
+        let reader = BufReader::new(file);
+        let mut out = Vec::new();
+        for line in reader.lines() {
+            let line = line?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let rec: FlowRecord = serde_json::from_str(&line)
+                .map_err(|e| OafError::Config(format!("bad record line: {e}")))?;
+            out.push(rec);
+        }
+        Ok(out)
+    }
+
+    pub fn clear(&self) -> Result<()> {
+        let path = self.records_file();
+        if path.exists() {
+            fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+
+    /// Compute aggregate statistics over all records.
+    pub fn stats(&self) -> Result<Stats> {
+        let records = self.read_all()?;
+        Ok(compute_stats(&records))
+    }
+}
+
+/// Aggregate a slice of records into statistics.
+pub fn compute_stats(records: &[FlowRecord]) -> Stats {
+    let mut stats = Stats {
+        total_flows: records.len(),
+        ..Default::default()
+    };
+
+    let mut by_app: BTreeMap<(u32, String), (usize, u64, usize)> = BTreeMap::new();
+    let mut by_mac: BTreeMap<String, (usize, u64)> = BTreeMap::new();
+
+    for r in records {
+        stats.total_bytes += r.bytes;
+        if r.blocked {
+            stats.blocked_flows += 1;
+        }
+        let app_entry = by_app
+            .entry((r.appid, r.app_name.clone()))
+            .or_insert((0, 0, 0));
+        app_entry.0 += 1;
+        app_entry.1 += r.bytes;
+        if r.blocked {
+            app_entry.2 += 1;
+        }
+        let mac_entry = by_mac.entry(r.src_mac.clone()).or_insert((0, 0));
+        mac_entry.0 += 1;
+        mac_entry.1 += r.bytes;
+    }
+
+    stats.by_app = by_app
+        .into_iter()
+        .map(
+            |((appid, app_name), (flows, bytes, blocked_flows))| AppStat {
+                appid,
+                app_name,
+                flows,
+                bytes,
+                blocked_flows,
+            },
+        )
+        .collect();
+    stats.by_mac = by_mac
+        .into_iter()
+        .map(|(mac, (flows, bytes))| MacStat { mac, flows, bytes })
+        .collect();
+    stats
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec(appid: u32, name: &str, mac: &str, bytes: u64, blocked: bool) -> FlowRecord {
+        FlowRecord {
+            timestamp: 1,
+            src_mac: mac.to_string(),
+            src_ip: "10.0.0.1".into(),
+            dst_ip: "1.2.3.4".into(),
+            dst_port: 443,
+            protocol: "tcp".into(),
+            appid,
+            app_name: name.to_string(),
+            bytes,
+            blocked,
+        }
+    }
+
+    #[test]
+    fn aggregate_stats() {
+        let records = vec![
+            rec(1001, "Chat", "AA", 10, false),
+            rec(1001, "Chat", "AA", 20, true),
+            rec(2001, "Game", "BB", 5, false),
+        ];
+        let s = compute_stats(&records);
+        assert_eq!(s.total_flows, 3);
+        assert_eq!(s.total_bytes, 35);
+        assert_eq!(s.blocked_flows, 1);
+        assert_eq!(s.by_app.len(), 2);
+        assert_eq!(s.by_mac.len(), 2);
+
+        let chat = s.by_app.iter().find(|a| a.appid == 1001).unwrap();
+        assert_eq!(chat.flows, 2);
+        assert_eq!(chat.bytes, 30);
+        assert_eq!(chat.blocked_flows, 1);
+    }
+
+    #[test]
+    fn store_round_trip() {
+        // Use a workspace-local temp dir: `std::env::temp_dir()` may be
+        // restricted for spawned test binaries under some sandboxes.
+        let base = std::env::current_dir()
+            .unwrap_or_else(|_| std::env::temp_dir())
+            .join("target")
+            .join("oaf-record-test");
+        let dir = base.join(format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = RecordStore::new(&dir);
+        store.clear().ok();
+        store.append(&rec(1001, "Chat", "AA", 10, false)).unwrap();
+        let all = store.read_all().unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(store.stats().unwrap().total_flows, 1);
+        store.clear().unwrap();
+        assert_eq!(store.read_all().unwrap().len(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

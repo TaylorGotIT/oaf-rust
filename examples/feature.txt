@@ -1,0 +1,16 @@
+# Example application signature database (plaintext).
+# Format: `app <id> <class_id> <name> <feature>[,<feature>...]`
+# Feature: `<proto>:<port>:<host>:<uri>:<payload>` where `*` means "any".
+version 1.0.0
+class 1 Chat
+class 2 Game
+class 3 Video
+class 4 Shopping
+class 5 Music
+app 1001 1 Facebook tcp:443:facebook.com:*:*
+app 1002 1 Whatsapp tcp:5222:whatsapp:*:*
+app 1003 1 X tcp:443:twitter.com:*:*,tcp:443:api.x.com:*:*
+app 2001 2 ExampleGame udp:9999:game.example.com:*:1=16|3=03
+app 3001 3 ExampleVideo tcp:443:video.example.com:*:*
+app 4001 4 ExampleShop tcp:443:shop.example.com:*:*
+app 5001 5 ExampleMusic tcp:443:music.example.com:*:*

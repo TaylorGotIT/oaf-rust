@@ -1,0 +1,9 @@
+# Rust on Windows without MSVC: use the GNU toolchain with the self-contained
+# LLVM linker (rust-lld) and the bundled mingw CRT, so no external gcc/link.exe
+# or Visual Studio Build Tools are required.
+[target.x86_64-pc-windows-gnu]
+linker = "rust-lld"
+rustflags = ["-C", "link-self-contained=yes"]
+
+[build]
+jobs = 4

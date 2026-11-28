@@ -1,0 +1,23 @@
+# OAF-Rust engine daemon (systemd unit).
+#
+# The daemon runs in the foreground (12-factor style). Live NFQUEUE enforcement
+# is the Linux follow-up phase; this unit is a reference for that deployment.
+# Replace /etc/oaf/config.toml with your configuration path.
+
+[Unit]
+Description=OAF-Rust application filter engine
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/oafctl -c /etc/oaf/config.toml run
+Restart=on-failure
+RestartSec=5
+User=root
+# NFQUEUE capture and nftables/iptables manipulation require privileges.
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
