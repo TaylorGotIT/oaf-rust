@@ -14,6 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::dns::{parse_dns, DnsCache};
 use crate::feature::db::FeatureDb;
 use crate::hash::{hex, sha256};
 use crate::matcher::MatchContext;
@@ -76,6 +77,10 @@ pub fn extract_unknown(path: &Path, db: &FeatureDb) -> Result<Vec<UnknownFlow>> 
 
 /// Aggregate unidentified flows from in-memory pcap bytes.
 pub fn extract_unknown_bytes(bytes: &[u8], db: &FeatureDb) -> Result<Vec<UnknownFlow>> {
+    // Pass 1: learn IP → domain from DNS answers so host-less flows (QUIC,
+    // ECH, bare-IP connections) can still be attributed to a domain.
+    let dns = collect_dns(bytes)?;
+
     let mut reader = PcapReader::parse(bytes)?;
     // Key: (proto, dport, host, uri_prefix, fingerprint)
     let mut map: BTreeMap<FlowKey, Agg> = BTreeMap::new();
@@ -84,11 +89,21 @@ pub fn extract_unknown_bytes(bytes: &[u8], db: &FeatureDb) -> Result<Vec<Unknown
         let Some(pkt) = reader.parse_frame(rec.frame)? else {
             continue;
         };
+        // DNS is infrastructure, not application traffic — don't report it.
+        if pkt.dst_port == 53 || pkt.src_port == 53 {
+            continue;
+        }
+        // Fall back to the DNS cache when the packet carries no cleartext host.
+        let host = pkt
+            .host
+            .clone()
+            .or_else(|| dns.lookup(&pkt.dst_ip, rec.ts_sec).map(|s| s.to_string()));
+
         let ctx = MatchContext {
             protocol: pkt.protocol,
             dest_port: Some(pkt.dst_port),
             payload: &pkt.payload,
-            host: pkt.host.as_deref(),
+            host: host.as_deref(),
             uri: pkt.uri.as_deref(),
         };
         if db.match_app(&ctx).is_some() {
@@ -96,7 +111,7 @@ pub fn extract_unknown_bytes(bytes: &[u8], db: &FeatureDb) -> Result<Vec<Unknown
         }
 
         let proto = pkt.protocol.to_string();
-        let host = pkt.host.as_deref().map(normalize_host);
+        let host = host.as_deref().map(normalize_host);
         let uri = pkt.uri.as_deref().map(uri_prefix);
         let fp = payload_fingerprint(&pkt.payload);
         let key = (
@@ -139,6 +154,26 @@ pub fn extract_unknown_bytes(bytes: &[u8], db: &FeatureDb) -> Result<Vec<Unknown
         .collect();
     flows.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.dport.cmp(&b.dport)));
     Ok(flows)
+}
+
+/// First pass: collect DNS A/AAAA answers into a TTL-bounded IP→domain cache.
+fn collect_dns(bytes: &[u8]) -> Result<DnsCache> {
+    let mut cache = DnsCache::new();
+    let mut reader = PcapReader::parse(bytes)?;
+    while let Some(rec) = reader.next_record()? {
+        let Some(pkt) = reader.parse_frame(rec.frame)? else {
+            continue;
+        };
+        if pkt.dst_port != 53 && pkt.src_port != 53 {
+            continue;
+        }
+        if let Some(msg) = parse_dns(&pkt.payload) {
+            for ip in &msg.ips {
+                cache.insert(ip, &msg.qname, msg.ttl, rec.ts_sec);
+            }
+        }
+    }
+    Ok(cache)
 }
 
 /// Build a [`Report`] value from aggregated flows.
@@ -258,5 +293,80 @@ mod tests {
     fn uri_prefix_strips_query_and_fragment() {
         assert_eq!(uri_prefix("/a/b?x=1#frag"), "/a/b");
         assert_eq!(uri_prefix(""), "/");
+    }
+
+    /// A DNS response for `ip111.cn -> 104.21.0.1`.
+    fn dns_response() -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&[0x12, 0x34, 0x81, 0x80]);
+        b.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+        b.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+        b.extend_from_slice(&[0x05]);
+        b.extend_from_slice(b"ip111");
+        b.extend_from_slice(&[0x02]);
+        b.extend_from_slice(b"cn");
+        b.extend_from_slice(&[0x00]);
+        b.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+        b.extend_from_slice(&[0xc0, 0x0c]);
+        b.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+        b.extend_from_slice(&[0x00, 0x00, 0x01, 0x2c]);
+        b.extend_from_slice(&[0x00, 0x04]);
+        b.extend_from_slice(&[104, 21, 0, 1]);
+        b
+    }
+
+    fn udp_frame(src: [u8; 4], dst: [u8; 4], sport: u16, dport: u16, payload: &[u8]) -> Vec<u8> {
+        let mut f = Vec::new();
+        f.extend_from_slice(&[0x00, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        f.extend_from_slice(&[0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb]);
+        f.extend_from_slice(&[0x08, 0x00]);
+        let total = 20 + 8 + payload.len();
+        let mut ip = vec![0u8; 20];
+        ip[0] = 0x45;
+        ip[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+        ip[8] = 64;
+        ip[9] = 17;
+        ip[12..16].copy_from_slice(&src);
+        ip[16..20].copy_from_slice(&dst);
+        f.extend_from_slice(&ip);
+        let mut udp = vec![0u8; 8];
+        udp[0..2].copy_from_slice(&sport.to_be_bytes());
+        udp[2..4].copy_from_slice(&dport.to_be_bytes());
+        udp[4..6].copy_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+        f.extend_from_slice(&udp);
+        f.extend_from_slice(payload);
+        f
+    }
+
+    fn build_pcap(frames: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0xa1, 0xb2, 0xc3, 0xd4]);
+        out.extend_from_slice(&[0x00, 0x02, 0x00, 0x04]);
+        out.extend_from_slice(&[0; 4]);
+        out.extend_from_slice(&[0; 4]);
+        out.extend_from_slice(&[0x00, 0x00, 0xff, 0xff]);
+        out.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+        for (i, f) in frames.iter().enumerate() {
+            out.extend_from_slice(&(i as u32).to_be_bytes());
+            out.extend_from_slice(&[0; 4]);
+            out.extend_from_slice(&(f.len() as u32).to_be_bytes());
+            out.extend_from_slice(&(f.len() as u32).to_be_bytes());
+            out.extend_from_slice(f);
+        }
+        out
+    }
+
+    #[test]
+    fn dns_fills_host_for_host_less_flow() {
+        // DNS answer (ip111.cn -> 104.21.0.1) then a host-less UDP/443 flow.
+        let f1 = udp_frame([8, 8, 8, 8], [192, 168, 1, 10], 53, 53535, &dns_response());
+        let f2 = udp_frame([192, 168, 1, 10], [104, 21, 0, 1], 50000, 443, &[0xab; 20]);
+        let pcap = build_pcap(&[f1, f2]);
+        let db = FeatureDb::default();
+        let flows = extract_unknown_bytes(&pcap, &db).expect("extract");
+        assert_eq!(flows.len(), 1);
+        assert_eq!(flows[0].proto, "udp");
+        assert_eq!(flows[0].dport, 443);
+        assert_eq!(flows[0].host.as_deref(), Some("ip111.cn"));
     }
 }
