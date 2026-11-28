@@ -34,8 +34,8 @@ data_path = "/var/lib/oaf"   # 流记录目录
 
 [server]                     # 签名服务器 + 自动同步
 url = ""                     # 例如 "http://192.168.75.14:8700"；留空则关闭自动同步
-sync_interval_secs = 3600    # 守护进程重新拉取间隔（0 = 只在启动时同步一次）
 auto_sync = true             # oafctl run 时是否自动同步
+sync_at = "02:00"            # 每天本地时间几点同步（HH:MM，本地时区）
 
 whitelist_domains = []  # 豁免域名列表
 devices = []            # [{mac, name, user_id}]

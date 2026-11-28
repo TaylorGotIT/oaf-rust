@@ -81,8 +81,8 @@ data_path = "/var/lib/oaf"
 
 [server]
 url = ""
-sync_interval_secs = 3600
 auto_sync = true
+sync_at = "02:00"
 EOF
 
 cat > "$DATA/etc/init.d/oafctl" <<'EOF'

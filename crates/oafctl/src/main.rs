@@ -161,8 +161,9 @@ enum FeatureSub {
     },
     /// Pull the latest bundle from a signature server (manifest + sha256 verify).
     Sync {
+        /// Server URL (default: `server.url` from the config).
         #[arg(long, value_name = "URL")]
-        server: String,
+        server: Option<String>,
     },
     /// Manage custom application signatures.
     Custom(CustomCmd),
@@ -672,7 +673,19 @@ fn cmd_feature(cli: &Cli, cmd: &FeatureSub) -> anyhow::Result<()> {
             );
         }
         FeatureSub::Sync { server } => {
-            let (version, apps) = sync_from_server(cli, server)?;
+            let url = match server {
+                Some(s) => s.clone(),
+                None => {
+                    let cfg = load_config(cli)?;
+                    if cfg.server.url.is_empty() {
+                        anyhow::bail!(
+                            "no server URL: set `server.url` in the config or pass --server"
+                        );
+                    }
+                    cfg.server.url.clone()
+                }
+            };
+            let (version, apps) = sync_from_server(cli, &url)?;
             println!("synced feature db to version {version} ({apps} apps)");
         }
         FeatureSub::Custom(c) => cmd_custom(cli, &c.cmd)?,
@@ -1214,6 +1227,51 @@ fn cmd_ai(cli: &Cli, cmd: &AiSub) -> anyhow::Result<()> {
     }
 }
 
+/// Parse "HH:MM" into `(hour, minute)`.
+fn parse_hhmm(s: &str) -> Option<(u32, u32)> {
+    let (h, m) = s.split_once(':')?;
+    let h: u32 = h.trim().parse().ok()?;
+    let m: u32 = m.trim().parse().ok()?;
+    (h <= 23 && m <= 59).then_some((h, m))
+}
+
+/// Return a per-day slot id once the local `HH:MM` target has passed today.
+#[cfg(unix)]
+fn daily_slot(sync_at: &str) -> Option<String> {
+    let (th, tmin) = parse_hhmm(sync_at)?;
+    // SAFETY: `localtime_r` writes into `t` on success and returns non-null.
+    let now = unsafe { libc::time(std::ptr::null_mut()) };
+    let mut t: libc::tm = unsafe { std::mem::zeroed() };
+    let ok = unsafe { !libc::localtime_r(&now, &mut t).is_null() };
+    if !ok {
+        return None;
+    }
+    if (t.tm_hour as u32, t.tm_min as u32) < (th, tmin) {
+        return None;
+    }
+    Some(format!(
+        "{}-{}-{}",
+        t.tm_year + 1900,
+        t.tm_mon + 1,
+        t.tm_mday
+    ))
+}
+
+/// Non-Unix fallback: use UTC (deployment targets are Linux).
+#[cfg(not(unix))]
+fn daily_slot(sync_at: &str) -> Option<String> {
+    let (th, tm) = parse_hhmm(sync_at)?;
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let cur = (((secs / 3600) % 24) as u32, ((secs / 60) % 60) as u32);
+    if cur < (th, tm) {
+        return None;
+    }
+    Some((secs / 86400).to_string())
+}
+
 fn cmd_run(cli: &Cli, r: &RunCmd) -> anyhow::Result<()> {
     match &r.pcap {
         Some(pcap) => {
@@ -1224,9 +1282,8 @@ fn cmd_run(cli: &Cli, r: &RunCmd) -> anyhow::Result<()> {
             print(cli, &serde_json::to_value(&stats)?);
         }
         None => {
-            // Keep a supervised daemon alive. Live NFQUEUE enforcement is a
-            // follow-up; meanwhile the daemon also auto-syncs the feature
-            // library from the configured signature server.
+            // Keep a supervised daemon alive and auto-sync the feature
+            // library once per day at `server.sync_at` (local time).
             let cfg = load_config(cli)?;
             let db = load_combined_db(cli)?;
             eprintln!(
@@ -1236,35 +1293,27 @@ fn cmd_run(cli: &Cli, r: &RunCmd) -> anyhow::Result<()> {
             );
 
             let auto = cfg.server.auto_sync && !cfg.server.url.is_empty();
-            let interval = cfg.server.sync_interval_secs;
+            let sync_at = cfg.server.sync_at.clone();
             let server = cfg.server.url.clone();
             if auto {
-                eprintln!("oafd: auto-sync enabled ({server}, every {interval}s)");
+                eprintln!("oafd: auto-sync enabled (daily at {sync_at} local, server {server})");
             }
-            let mut last_sync = 0u64;
+            let mut last_slot: Option<String> = None;
             loop {
                 if auto {
-                    let now = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    let due = last_sync == 0 || (interval > 0 && now >= last_sync + interval);
-                    if due {
-                        match sync_from_server(cli, &server) {
-                            Ok((v, n)) => {
-                                eprintln!("oafd: auto-synced feature db to {v} ({n} apps)")
+                    if let Some(slot) = daily_slot(&sync_at) {
+                        if last_slot.as_deref() != Some(slot.as_str()) {
+                            match sync_from_server(cli, &server) {
+                                Ok((v, n)) => {
+                                    eprintln!("oafd: auto-synced feature db to {v} ({n} apps)")
+                                }
+                                Err(e) => eprintln!("oafd: auto-sync failed: {e:#}"),
                             }
-                            Err(e) => eprintln!("oafd: auto-sync failed: {e:#}"),
+                            last_slot = Some(slot);
                         }
-                        last_sync = now;
                     }
                 }
-                let tick = if interval == 0 {
-                    60
-                } else {
-                    interval.clamp(1, 60)
-                };
-                std::thread::sleep(std::time::Duration::from_secs(tick));
+                std::thread::sleep(std::time::Duration::from_secs(30));
             }
         }
     }

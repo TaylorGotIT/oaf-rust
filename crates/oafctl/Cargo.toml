@@ -22,3 +22,6 @@ anyhow.workspace = true
 [features]
 default = []
 tls = ["oaf-core/tls"]
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

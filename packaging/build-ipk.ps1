@@ -91,8 +91,8 @@ data_path = "/var/lib/oaf"
 
 [server]
 url = ""
-sync_interval_secs = 3600
 auto_sync = true
+sync_at = "02:00"
 "@
 [System.IO.File]::WriteAllText((Join-Path $data "etc\oaf\config.toml"), $config + "`n", [System.Text.Encoding]::ASCII)
 
