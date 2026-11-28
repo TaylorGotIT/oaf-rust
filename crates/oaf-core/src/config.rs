@@ -22,6 +22,8 @@ pub struct GlobalConfig {
     pub tcp_rst: bool,
     /// Shared HMAC key (64 hex chars) for verifying signed feature bundles.
     pub sign_key: String,
+    /// NFQUEUE number for enforcement (0 = observe-only AF_PACKET capture).
+    pub nfqueue: u16,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -80,6 +82,7 @@ impl Default for GlobalConfig {
             interfaces: Vec::new(),
             tcp_rst: true,
             sign_key: String::new(),
+            nfqueue: 0,
         }
     }
 }

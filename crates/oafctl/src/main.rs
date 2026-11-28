@@ -10,6 +10,8 @@ mod output;
 
 #[cfg(target_os = "linux")]
 mod live;
+#[cfg(target_os = "linux")]
+mod nfqueue;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1293,8 +1295,13 @@ fn cmd_run(cli: &Cli, r: &RunCmd) -> anyhow::Result<()> {
             {
                 let cfg2 = cfg.clone();
                 let db2 = db.clone();
+                let nfq = cfg.global.nfqueue;
                 std::thread::spawn(move || {
-                    if let Err(e) = live::run_capture(cfg2, db2) {
+                    if nfq > 0 {
+                        if let Err(e) = nfqueue::run(&cfg2, &db2, nfq) {
+                            eprintln!("oafd: nfqueue stopped: {e:#}");
+                        }
+                    } else if let Err(e) = live::run_capture(cfg2, db2) {
                         eprintln!("oafd: live capture stopped: {e:#}");
                     }
                 });
