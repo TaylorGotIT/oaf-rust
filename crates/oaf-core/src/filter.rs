@@ -57,10 +57,12 @@ pub fn is_ephemeral(dport: u16) -> bool {
 
 /// The port that carries the service for this packet.
 ///
-/// Outbound traffic puts the service port in `dst_port`; return traffic (whose
-/// destination is a local/private address) carries it in `src_port`.
-pub fn service_port(dst_ip: &str, src_port: u16, dst_port: u16) -> u16 {
-    if is_local_ip(dst_ip) {
+/// Outbound traffic sends from an ephemeral port to the service port; return
+/// traffic is the mirror image (service port in `src_port`, ephemeral in
+/// `dst_port`). Judging by the ports also works when the server itself lives on
+/// a private address (e.g. a local DNS resolver).
+pub fn service_port(_dst_ip: &str, src_port: u16, dst_port: u16) -> u16 {
+    if is_ephemeral(dst_port) && !is_ephemeral(src_port) {
         src_port
     } else {
         dst_port
