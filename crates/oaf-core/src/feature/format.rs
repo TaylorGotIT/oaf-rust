@@ -24,8 +24,20 @@ fn forbidden(c: char) -> bool {
 }
 
 fn validate_host(text: &str) -> Result<String> {
-    if text.is_empty() || text.len() > 128 || text.chars().any(forbidden) {
+    if text.is_empty() || text.len() > 128 || text.chars().any(forbidden) || text.contains('*') {
         return Err(OafError::InvalidFeature("host is invalid".into()));
+    }
+    // Require a real domain (a dot plus a >=2-char TLD) instead of a bare
+    // keyword like `line`, which matches far too broadly as a substring and
+    // causes false positives (e.g. `line` hitting `airline.com`).
+    let tld_ok = text
+        .rsplit_once('.')
+        .map(|(_, tld)| tld.len() >= 2)
+        .unwrap_or(false);
+    if !tld_ok || text.starts_with('.') || text.ends_with('.') {
+        return Err(OafError::InvalidFeature(
+            "host must be a domain (e.g. example.com), not a bare keyword".into(),
+        ));
     }
     Ok(text.to_string())
 }
@@ -202,6 +214,21 @@ mod tests {
         assert!(parse_feature_text("tcp:*:*:*:*").is_err()); // no concrete fields
         assert!(parse_payload_text("1=1").is_err()); // value must be 2 hex digits
         assert!(parse_payload_text("x=16").is_err()); // bad offset
+    }
+
+    #[test]
+    fn host_requires_a_real_domain() {
+        // Bare keywords (no dot) would match far too broadly as substrings.
+        assert!(parse_feature_text("tcp:443:line:*:*").is_err());
+        assert!(parse_feature_text("tcp:443:youtube:*:*").is_err());
+        // Wildcards / leading dots are not supported by substring matching.
+        assert!(parse_feature_text("tcp:443:*.example.com:*:*").is_err());
+        assert!(parse_feature_text("tcp:443:.example.com:*:*").is_err());
+        // A 1-char TLD is not a real domain.
+        assert!(parse_feature_text("tcp:443:a.b:*:*").is_err());
+        // Real domains are accepted.
+        assert!(parse_feature_text("tcp:443:example.com:*:*").is_ok());
+        assert!(parse_feature_text("tcp:443:www.example.co:*:*").is_ok());
     }
 
     #[test]

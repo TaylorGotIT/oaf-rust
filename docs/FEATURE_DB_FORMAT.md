@@ -47,9 +47,11 @@ app 2001 2 ExampleGame udp:9999:game.example.com:*:1=16|3=03
 |---|---|---|
 | proto | `tcp` / `udp` | 必填 |
 | port | `*`（任意）、单端口、或 `start-end` 区间 | 1..65535 |
-| host | 域名子串（HTTPS 走 SNI，HTTP 走 Host，大小写不敏感） | `*` 或 ≤128，不含空白/`:`/`,` |
+| host | 域名子串（HTTPS 走 SNI，HTTP 走 Host，大小写不敏感） | `*` 或**真实域名**（含 `.`、TLD 至少 2 字符，如 `example.com`），≤128，不含空白/`:`/`,`/`*` |
 | uri | HTTP 请求路径子串 | `*` 或 ≤256 |
 | payload | `offset=hex[|offset=hex...]` 偏移字节匹配 | offset 为 i32（负值从末尾计） |
+
+> **host 不接受裸关键词**（如 `line`、`youtube`）：子串匹配下会误伤 `airline.com` 之类的域名。请写全域名，如 `line.me`、`youtube.com`。也不支持 `*.example.com` 这种通配（匹配是纯子串）。
 
 示例：
 ```

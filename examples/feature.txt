@@ -8,7 +8,7 @@ class 3 Video
 class 4 Shopping
 class 5 Music
 app 1001 1 Facebook tcp:443:facebook.com:*:*
-app 1002 1 Whatsapp tcp:5222:whatsapp:*:*
+app 1002 1 Whatsapp tcp:5222:whatsapp.com:*:*
 app 1003 1 X tcp:443:twitter.com:*:*,tcp:443:api.x.com:*:*
 app 2001 2 ExampleGame udp:9999:game.example.com:*:1=16|3=03
 app 3001 3 ExampleVideo tcp:443:video.example.com:*:*
