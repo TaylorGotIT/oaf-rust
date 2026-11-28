@@ -181,6 +181,7 @@ pub fn run_capture(cfg: Config, db: FeatureDb) -> Result<()> {
                         unknown.add(
                             &pkt.protocol.to_string(),
                             pkt.dst_port,
+                            &pkt.dst_ip,
                             pkt.host.as_deref(),
                             pkt.payload.len() as u64 + 40,
                             now_secs(),
