@@ -34,16 +34,19 @@ impl UnknownCollector {
         bytes: u64,
         now: u64,
     ) {
-        if is_internal_ip(dst_ip) {
+        // Loopback / link-local / broadcast are never application traffic.
+        if is_local_ip(dst_ip) {
             return;
         }
         // Infrastructure protocols are already "known" (DHCP, DNS, NTP, ...).
         if is_infra_port(dport) {
             return;
         }
-        // Keep flows with an SNI/Host, or a service (privileged) port.
+        // Without a host, an ephemeral destination port is the inbound response
+        // direction (a client port), not an app. Intranet apps on real service
+        // ports (e.g. 192.168.1.10:445) are kept.
         let host = host.map(str::trim).filter(|h| !h.is_empty());
-        if host.is_none() && dport > 1024 {
+        if host.is_none() && is_ephemeral(dport) {
             return;
         }
         let key = (
@@ -86,23 +89,22 @@ impl UnknownCollector {
     }
 }
 
-/// Whether `ip` is private/loopback/link-local (i.e. LAN or this host).
-fn is_internal_ip(ip: &str) -> bool {
+/// Loopback / link-local / unspecified / broadcast: never an app.
+fn is_local_ip(ip: &str) -> bool {
     if let Ok(v4) = ip.parse::<std::net::Ipv4Addr>() {
-        return v4.is_private()
-            || v4.is_loopback()
-            || v4.is_link_local()
-            || v4.is_unspecified()
-            || v4.is_broadcast();
+        return v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() || v4.is_broadcast();
     }
     if let Ok(v6) = ip.parse::<std::net::Ipv6Addr>() {
         let first = v6.segments()[0];
-        return v6.is_loopback()
-            || v6.is_unspecified()
-            || (first & 0xfe00) == 0xfc00 // fc00::/7 unique-local
-            || (first & 0xffc0) == 0xfe80; // fe80::/10 link-local
+        return v6.is_loopback() || v6.is_unspecified() || (first & 0xffc0) == 0xfe80;
     }
     false
+}
+
+/// Client-side ephemeral port range (Linux default 32768-60999, widened to
+/// the IANA 49152-65535 upper bound).
+fn is_ephemeral(dport: u16) -> bool {
+    dport >= 32768
 }
 
 /// Well-known infrastructure ports that are not "apps" to review.
@@ -147,13 +149,19 @@ mod tests {
         c.add("tcp", 22, "93.184.216.34", None, 50, 11);
         c.add("tcp", 50000, "93.184.216.34", None, 99, 13); // ephemeral -> filtered
         c.add("udp", 53, "8.8.8.8", None, 7, 14); // DNS -> filtered
-        c.add("tcp", 443, "192.168.1.5", Some("lan.local"), 5, 15); // LAN -> filtered
+        c.add("tcp", 445, "192.168.1.5", None, 5, 15); // intranet app -> kept
         c.add("udp", 67, "255.255.255.255", None, 5, 16); // DHCP -> filtered
+        c.add("tcp", 443, "127.0.0.1", Some("loop.local"), 5, 17); // loopback -> filtered
+        c.add("udp", 5353, "224.0.0.251", None, 5, 18); // mDNS -> filtered
 
         let r = c.take(&db).expect("report");
-        assert_eq!(r.flows.len(), 2);
-        assert!(r.flows.iter().all(|f| f.dport != 50000 && f.dport != 53));
+        assert_eq!(r.flows.len(), 3); // 443 example.com, tcp 22, intranet 445
         assert!(r.flows.iter().any(|f| f.dport == 22));
+        assert!(r.flows.iter().any(|f| f.dport == 445)); // intranet app kept
+        assert!(r
+            .flows
+            .iter()
+            .all(|f| !matches!(f.dport, 50000 | 53 | 67 | 5353)));
         let web = r
             .flows
             .iter()
