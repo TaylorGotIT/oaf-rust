@@ -283,6 +283,43 @@ impl Store {
         self.ai.as_ref()
     }
 
+    /// (proto, dport, host) triples already covered by approved signatures
+    /// (`pending.txt` + the published `base.txt`). Flow reports matching one of
+    /// these are suppressed so an approved app does not keep coming back.
+    fn approved_flow_keys(&self) -> std::collections::BTreeSet<(String, u16, String)> {
+        let mut set = std::collections::BTreeSet::new();
+        for file in ["pending.txt", "base.txt"] {
+            let text = fs::read_to_string(self.dir.join(file)).unwrap_or_default();
+            for line in text.lines() {
+                let l = line.trim();
+                if !l.starts_with("app ") {
+                    continue;
+                }
+                let mut it = l.splitn(5, char::is_whitespace);
+                let _ = it.next(); // "app"
+                let _ = it.next(); // appid
+                let _ = it.next(); // class
+                let _ = it.next(); // name
+                let Some(feats) = it.next() else { continue };
+                for f in feats.split(',') {
+                    let parts: Vec<&str> = f.trim().splitn(5, ':').collect();
+                    if parts.len() < 3 {
+                        continue;
+                    }
+                    let Ok(dport) = parts[1].trim().parse::<u16>() else {
+                        continue;
+                    };
+                    let host = parts[2].trim().to_ascii_lowercase();
+                    if host.is_empty() || host == "*" {
+                        continue;
+                    }
+                    set.insert((parts[0].trim().to_ascii_lowercase(), dport, host));
+                }
+            }
+        }
+        set
+    }
+
     /// Append a report and merge its flows into the candidate set.
     pub fn ingest(&self, report: &Report) -> Result<usize> {
         let mut f = OpenOptions::new()
@@ -293,7 +330,19 @@ impl Store {
         f.write_all(b"\n")?;
 
         let mut map = self.load_candidates()?;
+        let approved = self.approved_flow_keys();
         for flow in &report.flows {
+            // Already approved/published: never re-enter the review queue.
+            if let Some(host) = flow.host.as_deref() {
+                let key = (
+                    flow.proto.to_ascii_lowercase(),
+                    flow.dport,
+                    host.to_ascii_lowercase(),
+                );
+                if approved.contains(&key) {
+                    continue;
+                }
+            }
             let id = Self::candidate_id(
                 &flow.proto,
                 flow.dport,
