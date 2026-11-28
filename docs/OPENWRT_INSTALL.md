@@ -84,6 +84,17 @@ oafctl -c /etc/oaf/config.toml record list
 
 可指定接口（默认全部）：`oafctl config set global.interfaces '["br-lan"]'`。
 
+### 自动上报未识别流（填充审核台）
+
+守护进程会每 `global.report_interval_secs` 秒（默认 300）把**未识别**的应用流
+（有 SNI/域名的，或目标端口 ≤1024 的服务流）上报到 `server.url` 的 `/v1/report`，
+服务端审核台（`/v1/candidates`）就会出现候选。需要先在设备上配置服务器地址：
+
+```sh
+oafctl config set server.url http://<服务器>:8700
+oafctl config set global.report_interval_secs 300
+```
+
 > AF_PACKET 是**被动**抓包，不会阻断任何流量；崩溃只影响进程，不影响网络。
 
 ---

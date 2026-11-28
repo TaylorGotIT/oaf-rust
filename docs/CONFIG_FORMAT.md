@@ -19,6 +19,7 @@ sign_key = ""          # 特征库签名密钥（64 位 hex）
 nfqueue = 0            # NFQUEUE 队列号：0=仅观测(AF_PACKET)，>0=NFQUEUE 拦截
 auto_rule = true       # 启动时自动下发 iptables 规则、退出时删除
 nfqueue_chain = "FORWARD"  # 自动规则的 iptables 链
+report_interval_secs = 300 # 未识别流上报服务端的间隔（秒）
 
 [appfilter]
 enable = true

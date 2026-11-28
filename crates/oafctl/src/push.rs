@@ -23,6 +23,13 @@ impl UnknownCollector {
     }
 
     pub fn add(&mut self, proto: &str, dport: u16, host: Option<&str>, bytes: u64, now: u64) {
+        // Only client->server flows are useful for review: keep flows that
+        // carry an SNI/Host or target a service port, and skip DNS plus the
+        // inbound response direction (ephemeral destination port).
+        let host = host.map(str::trim).filter(|h| !h.is_empty());
+        if dport == 53 || (host.is_none() && dport > 1024) {
+            return;
+        }
         let key = (
             proto.to_string(),
             dport,
@@ -94,10 +101,13 @@ mod tests {
 
         c.add("tcp", 443, Some("EXAMPLE.com"), 100, 10);
         c.add("tcp", 443, Some("example.com"), 200, 12);
-        c.add("udp", 53, None, 50, 11);
+        c.add("udp", 123, None, 50, 11);
+        c.add("tcp", 50000, None, 99, 13); // inbound/ephemeral -> filtered
+        c.add("udp", 53, None, 7, 14); // DNS -> filtered
 
         let r = c.take(&db).expect("report");
         assert_eq!(r.flows.len(), 2);
+        assert!(r.flows.iter().all(|f| f.dport != 50000 && f.dport != 53));
         let web = r
             .flows
             .iter()
