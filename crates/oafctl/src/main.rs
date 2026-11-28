@@ -936,11 +936,18 @@ fn cmd_run(cli: &Cli, r: &RunCmd) -> anyhow::Result<()> {
             print(cli, &serde_json::to_value(&stats)?);
         }
         None => {
-            anyhow::bail!(
-                "live engine (NFQUEUE enforcement) requires Linux + root + libnetfilter_queue; \
-                 on this build use `oafctl run --pcap <file>` for offline replay, or \
-                 `oafctl analyze --pcap <file>`"
+            // Keep a supervised daemon alive. Live NFQUEUE enforcement is a
+            // follow-up; for now the service stays up and reports its load.
+            let cfg = load_config(cli)?;
+            let db = load_combined_db(cli)?;
+            eprintln!(
+                "oafd: engine started (idle) — {} apps loaded, appfilter={}",
+                db.app_count(),
+                cfg.appfilter.enable
             );
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(3600));
+            }
         }
     }
     Ok(())
