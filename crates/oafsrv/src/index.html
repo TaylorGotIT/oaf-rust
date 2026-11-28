@@ -381,7 +381,29 @@ async function approve(id) {
   if (!body.name || !body.feature) { setMsg('应用名和特征不能为空'); return; }
   const r = await fetch('/v1/approve', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   const j = await r.json();
-  setMsg(j.ok ? '✓ 已审核并加入待发布: ' + body.name + ' / ' + body.feature : '✗ 失败: ' + JSON.stringify(j));
+  if (j.ok) {
+    setMsg('✓ 已审核并加入待发布: ' + body.name + ' / ' + body.feature);
+    removeReviewRow(id);
+  } else if (String(j.error || '').includes('no such candidate')) {
+    setMsg('该候选已被处理，已从列表移除');
+    removeReviewRow(id);
+  } else {
+    setMsg('✗ 失败: ' + JSON.stringify(j));
+  }
+}
+
+/** Drop one row from the review table immediately after it is consumed. */
+function removeReviewRow(id) {
+  reviewRows = reviewRows.filter((c) => c.id !== id);
+  document.querySelectorAll('#tbl tbody tr').forEach((tr) => {
+    const cb = tr.querySelector('input.sel-review');
+    if (cb && cb.dataset.id === id) tr.remove();
+  });
+  const noHost = reviewRows.filter((c) => !c.host).length;
+  if ($('#rstat')) {
+    $('#rstat').textContent = `共 ${reviewRows.length} 条，无域名 ${noHost} 条`;
+  }
+  if (!reviewRows.length) $('#empty').style.display = 'block';
 }
 
 async function batchApprove() {
@@ -400,6 +422,7 @@ async function batchApprove() {
   let m = j.ok ? ('✓ 批量审核 ' + j.approved + ' 条') : ('✗ ' + JSON.stringify(j));
   if (j.ok && j.errors && j.errors.length) m += '，失败 ' + j.errors.length + ' 条';
   setMsg(m);
+  if (j.ok) load();
 }
 
 async function batchDeleteCandidates() {
