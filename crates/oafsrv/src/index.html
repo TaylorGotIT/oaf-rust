@@ -102,10 +102,8 @@
           <th class="sortable" data-key="host" onclick="sortBy('host')">host<span class="arrow"></span></th>
           <th class="sortable" data-key="uri_prefix" onclick="sortBy('uri_prefix')">uri<span class="arrow"></span></th>
           <th class="sortable" data-key="count" onclick="sortBy('count')">count<span class="arrow"></span></th>
-          <th class="sortable" data-key="ai_app" onclick="sortBy('ai_app')">AI 建议<span class="arrow"></span></th>
-          <th class="sortable" data-key="ai_class" onclick="sortBy('ai_class')">AI 类别<span class="arrow"></span></th>
-          <th class="sortable" data-key="ai_confidence" onclick="sortBy('ai_confidence')">置信度<span class="arrow"></span></th>
-          <th>appid</th><th>应用名</th><th>class</th><th>特征</th><th>操作</th>
+          <th class="sortable" data-key="ai_app" onclick="sortBy('ai_app')">AI 建议 · 类别 · 置信度<span class="arrow"></span></th>
+          <th>appid / 应用名</th><th>class</th><th>特征</th><th>操作</th>
         </tr>
       </thead>
       <tbody></tbody>
@@ -344,11 +342,14 @@ function renderReview() {
       '<td>' + esc(c.proto) + '</td><td>' + esc(c.dport) + '</td>' +
       '<td>' + esc(c.host || '*') + '</td><td>' + esc(c.uri_prefix || '*') + '</td>' +
       '<td>' + esc(c.count) + '</td>' +
-      '<td title="' + esc(c.ai_reason || '') + '">' + (c.ai_app ? '<span class="pill">' + iconFor(c.ai_app) + esc(c.ai_app) + '</span>' : '<span class="muted">—</span>') + '</td>' +
-      '<td>' + esc(c.ai_class || '—') + '</td>' +
-      '<td>' + esc(c.ai_confidence ?? '—') + '</td>' +
-      '<td><input id="appid_' + esc(c.id) + '" value="' + esc(appid) + '" size="6"></td>' +
-      '<td><input id="name_' + esc(c.id) + '" value="' + esc(name) + '" size="10"></td>' +
+      '<td title="' + esc(c.ai_reason || '') + '">' +
+        (c.ai_app
+          ? '<span class="pill">' + iconFor(c.ai_app) + esc(c.ai_app) + '</span>' +
+            (c.ai_class ? ' <span class="muted">' + esc(c.ai_class) + '</span>' : '') +
+            (c.ai_confidence != null ? ' <span class="muted">' + esc(c.ai_confidence) + '</span>' : '')
+          : '<span class="muted">—</span>') +
+      '</td>' +
+      '<td><input id="appid_' + esc(c.id) + '" value="' + esc(appid) + '" size="6"> <input id="name_' + esc(c.id) + '" value="' + esc(name) + '" size="10"></td>' +
       '<td><input id="cls_' + esc(c.id) + '" value="0" size="3"></td>' +
       '<td><input id="feat_' + esc(c.id) + '" value="' + esc(feature) + '" size="26"></td>' +
       '<td><button class="ok" onclick="approve(\'' + esc(c.id) + '\')">审核</button></td>';
