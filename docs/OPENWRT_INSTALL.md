@@ -103,8 +103,16 @@ oafctl -c /etc/oaf/config.toml config set appfilter.blocked_classes '[9]'
 
 ### 5.2 下发队列规则
 
-把需要裁决的流量送进 NFQUEUE。**按需缩小范围**（例如只拦特定网段/端口），避免把全部流量
-送入用户态：
+**默认自动下发**：`global.auto_rule = true`（默认）时，`oafctl run` 启动会自动执行
+
+```sh
+iptables -I <nfqueue_chain> -j NFQUEUE --queue-num <nfqueue> --queue-bypass
+```
+
+（`nfqueue_chain` 默认 `FORWARD`），并在收到 SIGTERM/SIGINT 退出时自动删除。
+`--queue-bypass` 让**没有用户态监听者时包直接放行**（fail-open），避免守护进程异常退出时断网。
+
+需要更精细的规则（只拦某网段/端口）时，把 `auto_rule` 设为 `false`，手动下发：
 
 ```sh
 # 拦截所有转发流量（局域网设备出网）

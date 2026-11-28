@@ -120,7 +120,7 @@ impl Nfqueue {
         buf.push(0); // nfgen_family = AF_UNSPEC
         buf.push(0); // version = NFNETLINK_V0
         buf.extend_from_slice(&self.queue.to_be_bytes()); // res_id (be16)
-        // struct nfqnl_msg_config_cmd { __u8 command; __u8 _pad; __be16 pf; }
+                                                          // struct nfqnl_msg_config_cmd { __u8 command; __u8 _pad; __be16 pf; }
         push_attr(&mut buf, NFQA_CFG_CMD, &[NFQNL_CFG_CMD_BIND, 0, 0, 0]);
         // struct nfqnl_msg_config_params { __be32 copy_range; __u8 copy_mode; }
         let mut params = Vec::new();
@@ -301,6 +301,9 @@ pub fn run(cfg: &Config, db: &FeatureDb, queue: u16) -> Result<()> {
     let mut last_flush = now_secs();
     let mut dropped = 0u64;
     loop {
+        if crate::rules::shutdown_requested() {
+            return Ok(());
+        }
         if let Some((verdict, pkt)) = q.process(cfg, db)? {
             let blocked = matches!(verdict, Verdict::Block { .. });
             if blocked {

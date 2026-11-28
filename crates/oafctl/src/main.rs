@@ -12,6 +12,8 @@ mod output;
 mod live;
 #[cfg(target_os = "linux")]
 mod nfqueue;
+#[cfg(target_os = "linux")]
+mod rules;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1287,12 +1289,24 @@ fn cmd_run(cli: &Cli, r: &RunCmd) -> anyhow::Result<()> {
             print(cli, &serde_json::to_value(&stats)?);
         }
         None => {
-            // Keep a supervised daemon alive: live capture (Linux) feeds the
-            // traffic table, plus a daily feature-library auto-sync.
+            // Keep a supervised daemon alive: live capture / nfqueue
+            // enforcement (Linux) feeds the traffic table, plus a daily
+            // feature-library auto-sync.
             let cfg = load_config(cli)?;
             let db = load_combined_db(cli)?;
+
             #[cfg(target_os = "linux")]
             {
+                rules::install_signal_handlers();
+                if cfg.global.nfqueue > 0 && cfg.global.auto_rule {
+                    match rules::install(cfg.global.nfqueue, &cfg.global.nfqueue_chain) {
+                        Ok(()) => eprintln!(
+                            "oafd: installed iptables rule: -I {} -j NFQUEUE --queue-num {} --queue-bypass",
+                            cfg.global.nfqueue_chain, cfg.global.nfqueue
+                        ),
+                        Err(e) => eprintln!("oafd: rule install failed: {e:#}"),
+                    }
+                }
                 let cfg2 = cfg.clone();
                 let db2 = db.clone();
                 let nfq = cfg.global.nfqueue;
@@ -1320,6 +1334,10 @@ fn cmd_run(cli: &Cli, r: &RunCmd) -> anyhow::Result<()> {
             }
             let mut last_slot: Option<String> = None;
             loop {
+                #[cfg(target_os = "linux")]
+                if rules::shutdown_requested() {
+                    break;
+                }
                 if auto {
                     if let Some(slot) = daily_slot(&sync_at) {
                         if last_slot.as_deref() != Some(slot.as_str()) {
@@ -1333,7 +1351,12 @@ fn cmd_run(cli: &Cli, r: &RunCmd) -> anyhow::Result<()> {
                         }
                     }
                 }
-                std::thread::sleep(std::time::Duration::from_secs(30));
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+            #[cfg(target_os = "linux")]
+            if cfg.global.nfqueue > 0 && cfg.global.auto_rule {
+                rules::remove(cfg.global.nfqueue, &cfg.global.nfqueue_chain);
+                eprintln!("oafd: removed iptables nfqueue rule");
             }
         }
     }

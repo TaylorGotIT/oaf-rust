@@ -139,6 +139,9 @@ pub fn run_capture(cfg: Config, db: FeatureDb) -> Result<()> {
     let mut flows: BTreeMap<FlowKey, Agg> = BTreeMap::new();
     let mut last_flush = now_secs();
     loop {
+        if crate::rules::shutdown_requested() {
+            return Ok(());
+        }
         match backend.next_frame() {
             Ok(Some(frame)) => {
                 if let Ok(Some(pkt)) = parse_ethernet(&frame.data) {

@@ -24,6 +24,10 @@ pub struct GlobalConfig {
     pub sign_key: String,
     /// NFQUEUE number for enforcement (0 = observe-only AF_PACKET capture).
     pub nfqueue: u16,
+    /// Auto-install/remove the iptables rule that feeds `nfqueue`.
+    pub auto_rule: bool,
+    /// iptables chain used by the auto-installed rule (e.g. "FORWARD").
+    pub nfqueue_chain: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -83,6 +87,8 @@ impl Default for GlobalConfig {
             tcp_rst: true,
             sign_key: String::new(),
             nfqueue: 0,
+            auto_rule: true,
+            nfqueue_chain: "FORWARD".into(),
         }
     }
 }
