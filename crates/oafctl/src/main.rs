@@ -75,6 +75,8 @@ enum Commands {
     Selfcheck,
     /// Offline pcap analysis (match + enforce + statistics).
     Analyze(AnalyzeCmd),
+    /// Export unidentified flow features (signature feedback loop).
+    Report(ReportCmd),
     /// Run the engine (offline pcap replay; live NFQUEUE engine requires Linux).
     Run(RunCmd),
 }
@@ -304,6 +306,22 @@ struct RunCmd {
     pcap: Option<PathBuf>,
 }
 
+#[derive(clap::Args)]
+struct ReportCmd {
+    /// Pcap file to scan for unidentified flows.
+    #[arg(long, value_name = "FILE")]
+    pcap: PathBuf,
+    /// Only report flows seen at least this many times.
+    #[arg(long, default_value_t = 1)]
+    min_count: u64,
+    /// Keep only the top N flows (by count).
+    #[arg(long)]
+    top: Option<usize>,
+    /// Write the report JSON to a file instead of stdout.
+    #[arg(short, long, value_name = "FILE")]
+    out: Option<PathBuf>,
+}
+
 fn main() {
     let cli = Cli::parse();
     if let Err(e) = run(&cli) {
@@ -324,6 +342,7 @@ fn run(cli: &Cli) -> anyhow::Result<()> {
         Commands::Status => cmd_status(cli),
         Commands::Selfcheck => cmd_selfcheck(cli),
         Commands::Analyze(a) => cmd_analyze(cli, a),
+        Commands::Report(r) => cmd_report(cli, r),
         Commands::Run(r) => cmd_run(cli, r),
     }
 }
@@ -923,6 +942,29 @@ fn cmd_analyze(cli: &Cli, a: &AnalyzeCmd) -> anyhow::Result<()> {
     }
     let stats = compute_stats(&records);
     print(cli, &serde_json::to_value(&stats)?);
+    Ok(())
+}
+
+fn cmd_report(cli: &Cli, r: &ReportCmd) -> anyhow::Result<()> {
+    let db = load_combined_db(cli)?;
+    let mut flows = oaf_core::report::extract_unknown(&r.pcap, &db)?;
+    flows.retain(|f| f.count >= r.min_count);
+    if let Some(n) = r.top {
+        flows.truncate(n);
+    }
+    let report = oaf_core::report::build_report(&db, flows);
+    let json = serde_json::to_string_pretty(&report)?;
+    match &r.out {
+        Some(path) => {
+            fs::write(path, &json)?;
+            println!(
+                "report written to {} ({} unknown flows)",
+                path.display(),
+                report.flows.len()
+            );
+        }
+        None => print(cli, &serde_json::to_value(&report)?),
+    }
     Ok(())
 }
 

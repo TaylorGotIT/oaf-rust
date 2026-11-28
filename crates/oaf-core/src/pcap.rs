@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: MIT
 //! Pure-Rust PCAP file reader (classic pcap format), no libpcap needed.
 
 use crate::packet::{parse_ethernet, parse_linux_cooked, parse_raw_ip, ParsedPacket};
@@ -15,6 +15,13 @@ pub enum Endian {
 pub const LINKTYPE_ETHERNET: u32 = 1;
 pub const LINKTYPE_RAW: u32 = 101;
 pub const LINKTYPE_LINUX_SLL: u32 = 113;
+
+/// One captured pcap record with its (coarse) timestamp.
+#[derive(Debug, Clone, Copy)]
+pub struct PacketRecord<'a> {
+    pub ts_sec: u64,
+    pub frame: &'a [u8],
+}
 
 fn read_u32(data: &[u8], off: usize, endian: Endian) -> Option<u32> {
     let s = data.get(off..off + 4)?;
@@ -65,11 +72,12 @@ impl<'a> PcapReader<'a> {
         self.linktype
     }
 
-    /// Return the next captured packet's bytes (frame, link-layer included).
-    pub fn next_packet(&mut self) -> Result<Option<&'a [u8]>> {
+    /// Return the next captured record (timestamp + frame bytes).
+    pub fn next_record(&mut self) -> Result<Option<PacketRecord<'a>>> {
         if self.pos + 16 > self.data.len() {
             return Ok(None);
         }
+        let ts_sec = read_u32(self.data, self.pos, self.endian).unwrap_or(0) as u64;
         let incl_len = read_u32(self.data, self.pos + 8, self.endian)
             .ok_or_else(|| OafError::Packet("truncated packet header".into()))?
             as usize;
@@ -79,9 +87,14 @@ impl<'a> PcapReader<'a> {
                 "packet length {incl_len} exceeds file at offset {start}"
             )));
         }
-        let pkt = &self.data[start..start + incl_len];
+        let frame = &self.data[start..start + incl_len];
         self.pos = start + incl_len;
-        Ok(Some(pkt))
+        Ok(Some(PacketRecord { ts_sec, frame }))
+    }
+
+    /// Return the next captured packet's bytes (frame, link-layer included).
+    pub fn next_packet(&mut self) -> Result<Option<&'a [u8]>> {
+        Ok(self.next_record()?.map(|r| r.frame))
     }
 
     /// Parse the next frame into a DPI-relevant packet, dispatching on

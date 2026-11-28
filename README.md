@@ -49,6 +49,16 @@ oafctl -c /etc/oaf/config.toml status
 oafctl -c /etc/oaf/config.toml selfcheck
 ```
 
+## 特征库回流（report）
+
+从 pcap 中抽取特征库**未识别**的流，输出签名级 JSON，形成「分析 → 补签名 → 再识别」闭环：
+
+```bash
+oafctl -c /etc/oaf/config.toml report --pcap capture.pcap --out report.json
+```
+
+输出字段：`proto / dport / host / uri_prefix / payload_fingerprint(SHA-256) / count / bytes / first_seen / last_seen`。补签名后再跑一次，对应流即从报告中消失。
+
 ## OpenWrt / ImmortalWrt 安装
 
 已在 **ImmortalWrt 23.05.2 x86_64** 上实测：`dist/oafctl_0.1.0_x86_64.ipk`（gzipped-tar 包格式，opkg 直接可装）。

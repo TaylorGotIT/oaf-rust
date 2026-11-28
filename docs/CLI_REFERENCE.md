@@ -61,7 +61,30 @@
 | `status` | 配置+特征库+统计摘要 |
 | `selfcheck` | 环境与依赖自检 |
 | `analyze --pcap F [--write]` | 离线匹配+裁决+统计（`--write` 落盘记录） |
-| `run --pcap F` | 离线回放；无参时提示实时 NFQUEUE 引擎需 Linux |
+| `report --pcap F [--min-count N] [--top N] [--out F]` | 导出未识别流特征（签名级 JSON，供特征库回流） |
+| `run --pcap F` | 离线回放；无参时常驻守护进程（实时 NFQUEUE 引擎需 Linux） |
+
+## report（特征库回流闭环）
+
+```bash
+oafctl -c /etc/oaf/config.toml report --pcap capture.pcap
+oafctl -c /etc/oaf/config.toml report --pcap capture.pcap --min-count 3 --top 50 --out report.json
+```
+
+从 pcap 中抽取**未被特征库识别**的流，聚合为签名级特征并输出 JSON（`schema: 1`）：
+
+```json
+{
+  "schema": 1, "generated_at": 1795860951, "db_version": "1.0.0", "app_count": 7,
+  "flows": [
+    { "proto": "tcp", "dport": 443, "host": "example.com", "uri_prefix": "/api/login",
+      "payload_fingerprint": "d8a5b6…", "count": 1, "bytes": 46,
+      "first_seen": 0, "last_seen": 0 }
+  ]
+}
+```
+
+用途：把「未识别流量 → 补签名 → 再识别」串成闭环；补上签名后再次运行，对应流即从报告中消失。后续 P1 可将该 JSON 上传到统一的特征库维护服务器。
 
 ## 输出示例
 

@@ -9,11 +9,13 @@
 pub mod config;
 pub mod error;
 pub mod feature;
+pub mod hash;
 pub mod matcher;
 pub mod model;
 pub mod packet;
 pub mod pcap;
 pub mod record;
+pub mod report;
 pub mod rule;
 
 pub use error::{OafError, Result};
