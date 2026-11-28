@@ -1029,8 +1029,13 @@ fn cmd_record(cli: &Cli, cmd: &RecordSub) -> anyhow::Result<()> {
             hours,
         } => {
             let (s, u) = record_window(*since, *until, *days, *hours);
-            let records = store.read_range(s, u)?;
-            let stats = oaf_core::record::compute_stats(&records);
+            let stats = match store.index_stats(s, u, store.index_interval())? {
+                Some(st) => st,
+                None => {
+                    let records = store.read_range(s, u)?;
+                    oaf_core::record::compute_stats(&records)
+                }
+            };
             print(cli, &serde_json::to_value(&stats)?);
         }
         RecordSub::Apps {
@@ -1040,8 +1045,13 @@ fn cmd_record(cli: &Cli, cmd: &RecordSub) -> anyhow::Result<()> {
             hours,
         } => {
             let (s, u) = record_window(*since, *until, *days, *hours);
-            let records = store.read_range(s, u)?;
-            let stats = oaf_core::record::compute_stats(&records);
+            let stats = match store.index_stats(s, u, store.index_interval())? {
+                Some(st) => st,
+                None => {
+                    let records = store.read_range(s, u)?;
+                    oaf_core::record::compute_stats(&records)
+                }
+            };
             let mut rows = stats.by_app.clone();
             rows.sort_by_key(|r| std::cmp::Reverse(r.bytes));
             println!(

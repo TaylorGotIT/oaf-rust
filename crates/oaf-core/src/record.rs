@@ -76,6 +76,7 @@ pub struct RecordStore {
     enabled: bool,
     max_file_bytes: u64,
     keep_files: usize,
+    index_interval: u64,
 }
 
 impl RecordStore {
@@ -97,7 +98,18 @@ impl RecordStore {
             enabled,
             max_file_bytes,
             keep_files: keep_files.max(1),
+            index_interval: 600,
         }
+    }
+
+    /// Same as [`with_options`], plus the traffic-index bucket width.
+    pub fn with_index_interval(mut self, interval: u64) -> Self {
+        self.index_interval = interval;
+        self
+    }
+
+    pub fn index_interval(&self) -> u64 {
+        self.index_interval
     }
 
     pub fn dir(&self) -> &Path {
@@ -194,6 +206,110 @@ impl RecordStore {
         let mut out = self.read_all()?;
         out.retain(|r| r.timestamp >= since && (until == 0 || r.timestamp <= until));
         Ok(out)
+    }
+
+    fn index_path(&self) -> PathBuf {
+        self.dir.join("stats_index.json")
+    }
+
+    /// Rebuild the per-bucket traffic index from the flow records.
+    ///
+    /// Layout: `{"<bucket_start>": {"<app>": [appid, flows, bytes, blocked]}}`
+    /// with buckets `interval` seconds wide.
+    pub fn rebuild_index(&self, interval: u64) -> Result<()> {
+        if interval == 0 {
+            return Ok(());
+        }
+        let records = self.read_all()?;
+        let mut buckets: BTreeMap<u64, BTreeMap<String, [u64; 4]>> = BTreeMap::new();
+        for r in &records {
+            let b = r.timestamp / interval * interval;
+            let e = buckets
+                .entry(b)
+                .or_default()
+                .entry(r.app_name.clone())
+                .or_insert([r.appid as u64, 0, 0, 0]);
+            e[1] += 1;
+            e[2] += r.bytes;
+            if r.blocked {
+                e[3] += 1;
+            }
+        }
+        fs::create_dir_all(&self.dir)?;
+        let body = serde_json::to_string(&buckets).map_err(|e| OafError::Config(e.to_string()))?;
+        fs::write(self.index_path(), body)?;
+        Ok(())
+    }
+
+    /// Per-app totals for `[since, until]` computed from the index.
+    ///
+    /// Returns `None` when the index is missing, empty or stale, so callers can
+    /// fall back to scanning the records.
+    pub fn index_stats(&self, since: u64, until: u64, interval: u64) -> Result<Option<Stats>> {
+        if interval == 0 {
+            return Ok(None);
+        }
+        let text = match fs::read_to_string(self.index_path()) {
+            Ok(t) => t,
+            Err(_) => return Ok(None),
+        };
+        let buckets: BTreeMap<u64, BTreeMap<String, [u64; 4]>> = match serde_json::from_str(&text) {
+            Ok(b) => b,
+            Err(_) => return Ok(None),
+        };
+        let Some(last) = buckets.keys().next_back().copied() else {
+            return Ok(None);
+        };
+        // Stale index: the newest bucket is more than two intervals behind the
+        // requested end (or the present).
+        let end = if until > 0 {
+            until
+        } else {
+            FlowRecord::now_timestamp()
+        };
+        if last.saturating_add(interval * 2) < end {
+            return Ok(None);
+        }
+
+        let mut per_app: BTreeMap<(u32, String), (usize, u64, usize)> = BTreeMap::new();
+        let mut total_flows = 0usize;
+        let mut total_bytes = 0u64;
+        let mut blocked_flows = 0usize;
+        for (b, apps) in &buckets {
+            if *b < since || (until > 0 && *b > until) {
+                continue;
+            }
+            for (name, v) in apps {
+                let e = per_app
+                    .entry((v[0] as u32, name.clone()))
+                    .or_insert((0, 0, 0));
+                e.0 += v[1] as usize;
+                e.1 += v[2];
+                e.2 += v[3] as usize;
+                total_flows += v[1] as usize;
+                total_bytes += v[2];
+                blocked_flows += v[3] as usize;
+            }
+        }
+
+        let mut by_app: Vec<AppStat> = per_app
+            .into_iter()
+            .map(|((appid, app_name), (flows, bytes, blocked))| AppStat {
+                appid,
+                app_name,
+                flows,
+                bytes,
+                blocked_flows: blocked,
+            })
+            .collect();
+        by_app.sort_by_key(|a| std::cmp::Reverse(a.bytes));
+        Ok(Some(Stats {
+            total_flows,
+            total_bytes,
+            blocked_flows,
+            by_app,
+            by_mac: Vec::new(),
+        }))
     }
 
     pub fn clear(&self) -> Result<()> {

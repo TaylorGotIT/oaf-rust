@@ -144,7 +144,8 @@ pub fn run_capture(cfg: Config, db: FeatureDb) -> Result<()> {
         cfg.record.enable,
         cfg.record.max_file_bytes,
         cfg.record.history_data_size as usize,
-    );
+    )
+    .with_index_interval(cfg.record.index_interval_secs);
     eprintln!(
         "oafd: live capture on {} ({} apps, record dir {})",
         iface.unwrap_or("*"),
@@ -302,6 +303,8 @@ fn flush(store: &RecordStore, flows: &mut BTreeMap<FlowKey, Agg>, now: u64) {
         }
     }
     flows.clear();
+    // Refresh the per-bucket traffic index so queries stay O(index).
+    let _ = store.rebuild_index(store.index_interval());
 }
 
 fn mac_of(frame: &[u8]) -> String {

@@ -299,7 +299,8 @@ pub fn run(cfg: &Config, db: &FeatureDb, queue: u16) -> Result<()> {
         cfg.record.enable,
         cfg.record.max_file_bytes,
         cfg.record.history_data_size as usize,
-    );
+    )
+    .with_index_interval(cfg.record.index_interval_secs);
     eprintln!(
         "oafd: nfqueue engine on queue {queue} ({} apps, appfilter={})",
         db.app_count(),
@@ -436,6 +437,8 @@ fn flush(store: &RecordStore, flows: &mut BTreeMap<FlowKey, Agg>, now: u64) {
         }
     }
     flows.clear();
+    // Refresh the per-bucket traffic index so queries stay O(index).
+    let _ = store.rebuild_index(store.index_interval());
 }
 
 fn now_secs() -> u64 {
