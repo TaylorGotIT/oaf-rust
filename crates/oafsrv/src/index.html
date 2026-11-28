@@ -126,6 +126,7 @@
     <input id="a_feat" placeholder="特征 tcp:443:host.tld:*:*" size="34">
     <button class="ok" onclick="saveApp()">保存</button>
     <button onclick="resetAppForm()">清空</button>
+    <input id="appq" placeholder="查询 appid / 应用名 / 特征" size="22" oninput="renderApps()">
     <button class="danger" onclick="batchDeleteApps()">批量删除</button>
     <button class="primary" onclick="aiIcons()">AI 补全图标</button>
     <button onclick="loadApps()">刷新</button>
@@ -135,7 +136,11 @@
     <table id="appTbl">
       <thead><tr>
         <th><input type="checkbox" id="selAllApps" title="全选" onchange="toggleAll('apps', this.checked)"></th>
-        <th>appid</th><th>class_id</th><th>应用名</th><th>特征</th><th>操作</th>
+        <th class="sortable" data-akey="appid" onclick="sortByApp('appid')">appid<span class="arrow"></span></th>
+        <th class="sortable" data-akey="class_id" onclick="sortByApp('class_id')">class_id<span class="arrow"></span></th>
+        <th class="sortable" data-akey="name" onclick="sortByApp('name')">应用名<span class="arrow"></span></th>
+        <th class="sortable" data-akey="feature" onclick="sortByApp('feature')">特征<span class="arrow"></span></th>
+        <th>操作</th>
       </tr></thead>
       <tbody></tbody>
     </table>
@@ -457,10 +462,45 @@ async function publish() {
 }
 
 /* ---------------- 特征库 ---------------- */
+let appRows = [];
+let appSortKey = 'appid';
+let appSortDir = 1;
+
+function sortByApp(key) {
+  if (appSortKey === key) appSortDir = -appSortDir;
+  else { appSortKey = key; appSortDir = 1; }
+  renderApps();
+}
+
 async function loadApps() {
   await loadIcons();
-  setAppMsg('');
-  const rows = await (await fetch('/v1/apps')).json();
+  appRows = await (await fetch('/v1/apps')).json();
+  renderApps();
+}
+
+function renderApps() {
+  const q = ($('#appq')?.value || '').trim().toLowerCase();
+  let rows = appRows.slice();
+  if (q) {
+    rows = rows.filter((a) =>
+      String(a.id).includes(q) ||
+      (a.name || '').toLowerCase().includes(q) ||
+      (a.feature || '').toLowerCase().includes(q) ||
+      String(a.class_id).includes(q));
+  }
+  const val = (a) => {
+    switch (appSortKey) {
+      case 'appid': return a.id || 0;
+      case 'class_id': return a.class_id || 0;
+      default: return (a[appSortKey] || '').toString().toLowerCase();
+    }
+  };
+  rows.sort((a, b) => {
+    const va = val(a), vb = val(b);
+    if (typeof va === 'number' && typeof vb === 'number') return (va - vb) * appSortDir;
+    return String(va).localeCompare(String(vb)) * appSortDir;
+  });
+
   const tb = $('#appTbl tbody'); tb.innerHTML = '';
   $('#appEmpty').style.display = rows.length ? 'none' : 'block';
   for (const a of rows) {
@@ -473,6 +513,12 @@ async function loadApps() {
       '<td><button onclick="editApp(' + a.id + ')">编辑</button> <button class="danger" onclick="delApp(' + a.id + ')">删除</button> <button onclick=\'setIcon(' + JSON.stringify(a.name) + ')\'>改图标</button></td>';
     tb.appendChild(tr);
   }
+  document.querySelectorAll('th[data-akey]').forEach((th) => {
+    const active = th.dataset.akey === appSortKey;
+    th.classList.toggle('sorted', active);
+    const arrow = th.querySelector('.arrow');
+    if (arrow) arrow.textContent = active ? (appSortDir < 0 ? ' ▼' : ' ▲') : '';
+  });
 }
 
 function editApp(id) {
