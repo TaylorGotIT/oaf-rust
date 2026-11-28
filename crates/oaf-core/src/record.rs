@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: MIT
 //! Flow records and aggregate statistics, persisted as JSON Lines.
 
 use std::collections::BTreeMap;
@@ -69,11 +69,31 @@ pub struct Stats {
 #[derive(Debug, Clone)]
 pub struct RecordStore {
     dir: PathBuf,
+    enabled: bool,
+    max_file_bytes: u64,
+    keep_files: usize,
 }
 
 impl RecordStore {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        RecordStore { dir: dir.into() }
+        Self::with_options(dir, true, 10 * 1024 * 1024, 10)
+    }
+
+    /// `enabled=false` turns recording off entirely (zero extra I/O);
+    /// `max_file_bytes` rotates `records.jsonl` once it grows past that size,
+    /// keeping at most `keep_files` rotated parts.
+    pub fn with_options(
+        dir: impl Into<PathBuf>,
+        enabled: bool,
+        max_file_bytes: u64,
+        keep_files: usize,
+    ) -> Self {
+        RecordStore {
+            dir: dir.into(),
+            enabled,
+            max_file_bytes,
+            keep_files: keep_files.max(1),
+        }
     }
 
     pub fn dir(&self) -> &Path {
@@ -84,39 +104,90 @@ impl RecordStore {
         self.dir.join("records.jsonl")
     }
 
+    fn rotated_files(&self) -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = fs::read_dir(&self.dir)
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.file_name()
+                            .and_then(|n| n.to_str())
+                            .map(|n| {
+                                n.starts_with("records.")
+                                    && n.ends_with(".jsonl")
+                                    && n != "records.jsonl"
+                            })
+                            .unwrap_or(false)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        v.sort();
+        v
+    }
+
     pub fn append(&self, rec: &FlowRecord) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
         fs::create_dir_all(&self.dir)?;
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.records_file())?;
+        let path = self.records_file();
+        if self.max_file_bytes > 0 {
+            if let Ok(meta) = fs::metadata(&path) {
+                if meta.len() >= self.max_file_bytes {
+                    self.rotate()?;
+                }
+            }
+        }
+        let mut f = OpenOptions::new().create(true).append(true).open(&path)?;
         serde_json::to_writer(&mut f, rec).map_err(|e| OafError::Config(e.to_string()))?;
         f.write_all(b"\n")?;
         Ok(())
     }
 
-    /// Read all records (oldest first).
-    pub fn read_all(&self) -> Result<Vec<FlowRecord>> {
+    fn rotate(&self) -> Result<()> {
         let path = self.records_file();
-        if !path.exists() {
-            return Ok(Vec::new());
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = fs::rename(&path, self.dir.join(format!("records.{ts}.jsonl")));
+        let files = self.rotated_files();
+        if files.len() > self.keep_files {
+            for p in &files[..files.len() - self.keep_files] {
+                let _ = fs::remove_file(p);
+            }
         }
-        let file = File::open(path)?;
-        let reader = BufReader::new(file);
+        Ok(())
+    }
+
+    /// Read all records, oldest first (rotated parts, then the live file).
+    pub fn read_all(&self) -> Result<Vec<FlowRecord>> {
         let mut out = Vec::new();
-        for line in reader.lines() {
-            let line = line?;
-            if line.trim().is_empty() {
+        let mut paths = self.rotated_files();
+        paths.push(self.records_file());
+        for path in paths {
+            if !path.exists() {
                 continue;
             }
-            let rec: FlowRecord = serde_json::from_str(&line)
-                .map_err(|e| OafError::Config(format!("bad record line: {e}")))?;
-            out.push(rec);
+            let file = File::open(&path)?;
+            for line in BufReader::new(file).lines() {
+                let line = line?;
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let rec: FlowRecord = serde_json::from_str(&line)
+                    .map_err(|e| OafError::Config(format!("bad record line: {e}")))?;
+                out.push(rec);
+            }
         }
         Ok(out)
     }
 
     pub fn clear(&self) -> Result<()> {
+        for p in self.rotated_files() {
+            let _ = fs::remove_file(p);
+        }
         let path = self.records_file();
         if path.exists() {
             fs::remove_file(path)?;

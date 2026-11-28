@@ -139,7 +139,12 @@ type FlowKey = (String, String, u16, String, u32);
 pub fn run_capture(cfg: Config, db: FeatureDb) -> Result<()> {
     let iface = cfg.global.interfaces.first().map(|s| s.as_str());
     let mut backend = LiveBackend::open(iface)?;
-    let store = RecordStore::new(&cfg.record.data_path);
+    let store = RecordStore::with_options(
+        &cfg.record.data_path,
+        cfg.record.enable,
+        cfg.record.max_file_bytes,
+        cfg.record.history_data_size as usize,
+    );
     eprintln!(
         "oafd: live capture on {} ({} apps, record dir {})",
         iface.unwrap_or("*"),

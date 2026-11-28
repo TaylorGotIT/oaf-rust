@@ -59,6 +59,9 @@ pub struct RecordConfig {
     pub history_data_size: u32,
     /// Directory for flow records and derived stats.
     pub data_path: String,
+    /// Rotate `records.jsonl` once it grows past this many bytes
+    /// (0 disables rotation). Default 10 MiB.
+    pub max_file_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -123,6 +126,7 @@ impl Default for RecordConfig {
             app_valid_time: 3,
             history_data_size: 10,
             data_path: default_data_dir().to_string_lossy().into_owned(),
+            max_file_bytes: 10 * 1024 * 1024,
         }
     }
 }

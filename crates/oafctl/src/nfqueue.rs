@@ -290,7 +290,12 @@ pub fn run(cfg: &Config, db: &FeatureDb, queue: u16) -> Result<()> {
         bail!("nfqueue number must be non-zero");
     }
     let q = Nfqueue::open(queue)?;
-    let store = RecordStore::new(&cfg.record.data_path);
+    let store = RecordStore::with_options(
+        &cfg.record.data_path,
+        cfg.record.enable,
+        cfg.record.max_file_bytes,
+        cfg.record.history_data_size as usize,
+    );
     eprintln!(
         "oafd: nfqueue engine on queue {queue} ({} apps, appfilter={})",
         db.app_count(),
