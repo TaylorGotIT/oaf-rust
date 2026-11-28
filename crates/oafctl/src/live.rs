@@ -46,6 +46,16 @@ impl LiveBackend {
                 &tv as *const libc::timeval as *const libc::c_void,
                 std::mem::size_of::<libc::timeval>() as libc::socklen_t,
             );
+            // Large capture buffer: the default is small and silently drops
+            // ClientHello segments under real traffic, losing the SNI.
+            let rcvbuf: libc::c_int = 8 * 1024 * 1024;
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                &rcvbuf as *const libc::c_int as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
 
             if let Some(name) = interface {
                 let cname = std::ffi::CString::new(name).context("bad interface name")?;
@@ -140,6 +150,7 @@ pub fn run_capture(cfg: Config, db: FeatureDb) -> Result<()> {
     let mut last_flush = now_secs();
     let mut unknown = crate::push::UnknownCollector::new();
     let mut last_push = now_secs();
+    let mut streams = oaf_core::stream::StreamCache::new();
     let report_interval = cfg.global.report_interval_secs.max(10);
     loop {
         if crate::rules::shutdown_requested() {
@@ -149,11 +160,15 @@ pub fn run_capture(cfg: Config, db: FeatureDb) -> Result<()> {
             Ok(Some(frame)) => {
                 if let Ok(Some(pkt)) = parse_ethernet(&frame.data) {
                     let src_mac = mac_of(&frame.data);
+                    let now = now_secs();
+                    // Always feed the stream cache: it both reassembles split
+                    // ClientHellos and remembers the host for later packets.
+                    let host = streams.feed(&pkt, now).or_else(|| pkt.host.clone());
                     let ctx = MatchContext {
                         protocol: pkt.protocol,
                         dest_port: Some(pkt.dst_port),
                         payload: &pkt.payload,
-                        host: pkt.host.as_deref(),
+                        host: host.as_deref(),
                         uri: pkt.uri.as_deref(),
                     };
                     let app = db.match_app(&ctx);
@@ -182,9 +197,9 @@ pub fn run_capture(cfg: Config, db: FeatureDb) -> Result<()> {
                             &pkt.protocol.to_string(),
                             pkt.dst_port,
                             &pkt.dst_ip,
-                            pkt.host.as_deref(),
+                            host.as_deref(),
                             pkt.payload.len() as u64 + 40,
-                            now_secs(),
+                            now,
                         );
                     }
                 }
@@ -200,6 +215,7 @@ pub fn run_capture(cfg: Config, db: FeatureDb) -> Result<()> {
         if now >= last_flush + 10 {
             flush(&store, &mut flows, now);
             last_flush = now;
+            streams.expire(now);
         }
         if now >= last_push + report_interval {
             if let Some(report) = unknown.take(&db) {

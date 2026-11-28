@@ -301,6 +301,7 @@ pub fn run(cfg: &Config, db: &FeatureDb, queue: u16) -> Result<()> {
     let mut last_flush = now_secs();
     let mut unknown = crate::push::UnknownCollector::new();
     let mut last_push = now_secs();
+    let mut streams = oaf_core::stream::StreamCache::new();
     let report_interval = cfg.global.report_interval_secs.max(10);
     let mut dropped = 0u64;
     loop {
@@ -312,11 +313,15 @@ pub fn run(cfg: &Config, db: &FeatureDb, queue: u16) -> Result<()> {
             if blocked {
                 dropped += 1;
             }
+            let now = now_secs();
+            // Always feed the stream cache: it both reassembles split
+            // ClientHellos and remembers the host for later packets.
+            let host = streams.feed(&pkt, now).or_else(|| pkt.host.clone());
             let ctx = MatchContext {
                 protocol: pkt.protocol,
                 dest_port: Some(pkt.dst_port),
                 payload: &pkt.payload,
-                host: pkt.host.as_deref(),
+                host: host.as_deref(),
                 uri: pkt.uri.as_deref(),
             };
             let (appid, app_name) = db
@@ -343,9 +348,9 @@ pub fn run(cfg: &Config, db: &FeatureDb, queue: u16) -> Result<()> {
                     &pkt.protocol.to_string(),
                     pkt.dst_port,
                     &pkt.dst_ip,
-                    pkt.host.as_deref(),
+                    host.as_deref(),
                     pkt.payload.len() as u64 + 40,
-                    now_secs(),
+                    now,
                 );
             }
         }
@@ -354,6 +359,7 @@ pub fn run(cfg: &Config, db: &FeatureDb, queue: u16) -> Result<()> {
         if now >= last_flush + 10 {
             flush(&store, &mut flows, now);
             last_flush = now;
+            streams.expire(now);
             if dropped > 0 {
                 eprintln!("oafd: nfqueue dropped {dropped} packets so far");
             }

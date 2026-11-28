@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: MIT
 //! Minimal network packet parsing (Ethernet/IPv4/IPv6/TCP/UDP + TLS/HTTP)
 //! sufficient to extract a [`matcher::MatchContext`] for DPI classification.
 //!
@@ -200,7 +200,7 @@ fn extract_app_payload(payload: &[u8]) -> (Option<String>, Option<String>) {
 }
 
 /// Extract the SNI server name from a TLS ClientHello, if present.
-fn extract_tls_sni(payload: &[u8]) -> Option<String> {
+pub(crate) fn extract_tls_sni(payload: &[u8]) -> Option<String> {
     if payload.len() < 9 || payload[0] != 0x16 || payload[5] != 0x01 {
         return None;
     }
