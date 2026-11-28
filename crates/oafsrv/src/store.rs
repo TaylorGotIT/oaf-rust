@@ -221,10 +221,14 @@ impl Store {
         if !map.contains_key(&req.id) {
             bail!("no such candidate id: {}", req.id);
         }
+        let name = req.name.trim();
+        if name.is_empty() || name.split_whitespace().count() != 1 {
+            bail!("app name must be a single non-empty token (no spaces)");
+        }
         parse_feature_text(&req.feature).context("invalid feature spec")?;
         let line = format!(
             "app {} {} {} {}\n",
-            req.appid, req.class_id, req.name, req.feature
+            req.appid, req.class_id, name, req.feature
         );
         let mut f = OpenOptions::new()
             .create(true)
@@ -299,6 +303,10 @@ impl Store {
         for line in pending.lines() {
             let l = line.trim();
             if l.is_empty() || l.starts_with('#') {
+                continue;
+            }
+            // Require `app <appid> <class> <name> <feature...>` (>= 5 fields).
+            if l.split_whitespace().count() < 5 {
                 continue;
             }
             out.push_str(l);
