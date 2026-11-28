@@ -103,8 +103,9 @@
           <th class="sortable" data-key="uri_prefix" onclick="sortBy('uri_prefix')">uri<span class="arrow"></span></th>
           <th class="sortable" data-key="count" onclick="sortBy('count')">count<span class="arrow"></span></th>
           <th class="sortable" data-key="ai_class" onclick="sortBy('ai_class')">AI 类别<span class="arrow"></span></th>
+          <th>应用名</th>
           <th class="sortable" data-key="ai_confidence" onclick="sortBy('ai_confidence')">置信度<span class="arrow"></span></th>
-          <th>应用名</th><th>class</th><th>特征</th><th>操作</th>
+          <th>class</th><th>特征</th><th>操作</th>
         </tr>
       </thead>
       <tbody></tbody>
@@ -343,8 +344,8 @@ function renderReview() {
       '<td>' + esc(c.host || '*') + '</td><td>' + esc(c.uri_prefix || '*') + '</td>' +
       '<td>' + esc(c.count) + '</td>' +
       '<td title="' + esc(c.ai_reason || '') + '">' + (c.ai_class ? esc(c.ai_class) : '<span class="muted">—</span>') + '</td>' +
-      '<td>' + esc(c.ai_confidence ?? '—') + '</td>' +
       '<td>' + iconFor(name) + '<input id="name_' + esc(c.id) + '" value="' + esc(name) + '" size="10"></td>' +
+      '<td>' + esc(c.ai_confidence ?? '—') + '</td>' +
       '<td><input id="cls_' + esc(c.id) + '" value="0" size="3"></td>' +
       '<td><input id="feat_' + esc(c.id) + '" value="' + esc(feature) + '" size="26"></td>' +
       '<td><button class="ok" onclick="approve(\'' + esc(c.id) + '\')">审核</button></td>';
