@@ -23,6 +23,8 @@ Windows 上若使用 GNU 工具链（无 MSVC / MinGW binutils），仓库已内
 
 启用 **HTTPS（TLS）客户端**：`cargo build --features tls`（需 C 编译器，用于编译 `ring`；建议在 Linux 上构建）。默认构建只支持 `http://`。
 
+HTTPS 选项：`--insecure`（跳过证书校验，仅测试用）、`--ca <ca.pem>`（信任私有 CA；服务端需使用 CA 签发的叶子证书链）。
+
 ## 快速开始
 
 ```bash

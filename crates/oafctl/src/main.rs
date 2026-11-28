@@ -49,9 +49,21 @@ struct Cli {
     #[arg(long, global = true)]
     no_color: bool,
 
+    /// Skip TLS certificate verification (danger: testing only).
+    #[arg(long, global = true)]
+    insecure: bool,
+
+    /// Custom CA certificate bundle in PEM format for HTTPS.
+    #[arg(long, global = true, value_name = "FILE")]
+    ca: Option<PathBuf>,
+
     #[command(subcommand)]
     command: Commands,
 }
+
+/// TLS knobs set once in `main` and read by `https_request`.
+static INSECURE_TLS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CA_FILE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
 
 #[derive(Subcommand)]
 enum Commands {
@@ -332,6 +344,8 @@ struct ReportCmd {
 
 fn main() {
     let cli = Cli::parse();
+    INSECURE_TLS.store(cli.insecure, std::sync::atomic::Ordering::Relaxed);
+    let _ = CA_FILE.set(cli.ca.as_ref().map(|p| p.to_string_lossy().into_owned()));
     if let Err(e) = run(&cli) {
         eprintln!("error: {e:#}");
         std::process::exit(1);
@@ -1212,6 +1226,58 @@ fn http_post(url: &str, body: &[u8]) -> anyhow::Result<Vec<u8>> {
     http_request("POST", url, body)
 }
 
+/// Certificate verifier that accepts everything (for `--insecure`).
+#[cfg(feature = "tls")]
+#[derive(Debug)]
+struct NoVerifier;
+
+#[cfg(feature = "tls")]
+impl rustls::client::danger::ServerCertVerifier for NoVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        use rustls::SignatureScheme::*;
+        vec![
+            RSA_PKCS1_SHA256,
+            RSA_PKCS1_SHA384,
+            RSA_PKCS1_SHA512,
+            ECDSA_NISTP256_SHA256,
+            ECDSA_NISTP384_SHA384,
+            ED25519,
+            RSA_PSS_SHA256,
+            RSA_PSS_SHA384,
+            RSA_PSS_SHA512,
+        ]
+    }
+}
+
 /// HTTPS (TLS) request via `rustls` + `webpki-roots` (public-CA verification).
 #[cfg(feature = "tls")]
 fn https_request(method: &str, url: &str, body: &[u8]) -> anyhow::Result<Vec<u8>> {
@@ -1230,12 +1296,28 @@ fn https_request(method: &str, url: &str, body: &[u8]) -> anyhow::Result<Vec<u8>
 
     let server_name = rustls::pki_types::ServerName::try_from(host.clone())
         .map_err(|_| anyhow::anyhow!("invalid TLS server name: {host}"))?;
-    let roots = rustls::RootCertStore {
-        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    let config = if INSECURE_TLS.load(std::sync::atomic::Ordering::Relaxed) {
+        rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoVerifier))
+            .with_no_client_auth()
+    } else if let Some(ca_path) = CA_FILE.get().and_then(|p| p.as_deref()) {
+        let pem = std::fs::read(ca_path)?;
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in rustls_pemfile::certs(&mut std::io::Cursor::new(pem)) {
+            roots.add(cert?)?;
+        }
+        rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth()
+    } else {
+        let roots = rustls::RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        };
+        rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth()
     };
-    let config = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
     let conn = rustls::ClientConnection::new(Arc::new(config), server_name)?;
     let sock = TcpStream::connect((host.as_str(), port))?;
     sock.set_read_timeout(Some(Duration::from_secs(30)))?;

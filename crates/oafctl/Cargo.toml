@@ -20,7 +20,8 @@ toml.workspace = true
 anyhow.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 webpki-roots = { version = "0.26", optional = true }
+rustls-pemfile = { version = "2", optional = true }
 
 [features]
 default = []
-tls = ["dep:rustls", "dep:webpki-roots"]
+tls = ["dep:rustls", "dep:webpki-roots", "dep:rustls-pemfile"]
