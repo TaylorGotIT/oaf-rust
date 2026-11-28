@@ -18,6 +18,8 @@ pub mod matcher;
 pub mod model;
 pub mod packet;
 pub mod pcap;
+#[cfg(feature = "pcapng")]
+pub mod pcapng;
 pub mod record;
 pub mod report;
 pub mod rule;

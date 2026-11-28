@@ -1427,7 +1427,8 @@ fn install_feature_bin(cli: &Cli, bytes: &[u8]) -> anyhow::Result<()> {
 
 fn classify_pcap(path: &Path, db: &FeatureDb) -> anyhow::Result<Vec<Value>> {
     let bytes = fs::read(path)?;
-    let mut reader = PcapReader::parse(&bytes)?;
+    let bytes = oaf_core::pcap::normalize(&bytes)?;
+    let mut reader = PcapReader::parse(bytes.as_ref())?;
     let mut out = Vec::new();
     while let Some(pkt) = reader.next_parsed()? {
         let ctx = MatchContext {
@@ -1458,7 +1459,8 @@ fn analyze_pcap(
     cfg: Option<&Config>,
 ) -> anyhow::Result<Vec<FlowRecord>> {
     let bytes = fs::read(path)?;
-    let mut reader = PcapReader::parse(&bytes)?;
+    let bytes = oaf_core::pcap::normalize(&bytes)?;
+    let mut reader = PcapReader::parse(bytes.as_ref())?;
     let mut records = Vec::new();
     while let Some(pkt) = reader.next_parsed()? {
         let ctx = MatchContext {

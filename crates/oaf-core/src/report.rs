@@ -77,6 +77,9 @@ pub fn extract_unknown(path: &Path, db: &FeatureDb) -> Result<Vec<UnknownFlow>> 
 
 /// Aggregate unidentified flows from in-memory pcap bytes.
 pub fn extract_unknown_bytes(bytes: &[u8], db: &FeatureDb) -> Result<Vec<UnknownFlow>> {
+    // Accept pcapng as well (dev/test builds) by normalising to classic pcap.
+    let bytes = crate::pcap::normalize(bytes)?;
+    let bytes = bytes.as_ref();
     // Pass 1: learn IP → domain from DNS answers so host-less flows (QUIC,
     // ECH, bare-IP connections) can still be attributed to a domain.
     let dns = collect_dns(bytes)?;

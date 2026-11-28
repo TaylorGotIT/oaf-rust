@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: MIT
 //! Unified output rendering: table / json / yaml / plain.
 //!
 //! Table rendering is implemented manually (no terminal/Windows-specific
@@ -26,15 +26,29 @@ pub fn render(value: &Value, fmt: OutputFormat) -> String {
     }
 }
 
+/// Longest cell text kept in a table; longer values are elided. Prevents a
+/// huge JSON field (e.g. a whole `report` array) from blowing up the table.
+const MAX_CELL: usize = 200;
+
+fn truncate_cell(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max).collect();
+    out.push('…');
+    out
+}
+
 fn cell_str(v: &Value) -> String {
-    match v {
+    let s = match v {
         Value::Null => String::new(),
         Value::Bool(b) => b.to_string(),
         Value::Number(n) => n.to_string(),
         Value::String(s) => s.clone(),
         Value::Array(a) => serde_json::to_string(a).unwrap_or_default(),
         Value::Object(o) => serde_json::to_string(o).unwrap_or_default(),
-    }
+    };
+    truncate_cell(&s, MAX_CELL)
 }
 
 fn visible_len(s: &str) -> usize {

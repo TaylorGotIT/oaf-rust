@@ -31,6 +31,30 @@ fn read_u32(data: &[u8], off: usize, endian: Endian) -> Option<u32> {
     })
 }
 
+/// Normalise pcap/pcapng input to a classic pcap byte slice.
+///
+/// pcapng (the Wireshark/tshark/dumpcap default) is only accepted when the
+/// crate is built with the `pcapng` feature (dev/test builds); the release
+/// build returns an actionable error instead.
+pub fn normalize(bytes: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>> {
+    use std::borrow::Cow;
+    if bytes.len() >= 4 && bytes[0..4] == [0x0a, 0x0d, 0x0d, 0x0a] {
+        #[cfg(feature = "pcapng")]
+        {
+            return Ok(Cow::Owned(crate::pcapng::to_pcap(bytes)?));
+        }
+        #[cfg(not(feature = "pcapng"))]
+        {
+            return Err(OafError::Packet(
+                "pcapng input: convert with `tshark -r in.pcapng -w out.pcap -F pcap` \
+                 (or build with the `pcapng` feature)"
+                    .into(),
+            ));
+        }
+    }
+    Ok(Cow::Borrowed(bytes))
+}
+
 /// Iterator over the packets of an in-memory pcap capture.
 #[derive(Debug)]
 pub struct PcapReader<'a> {
