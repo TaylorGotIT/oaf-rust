@@ -49,6 +49,35 @@ oafctl -c /etc/oaf/config.toml status
 oafctl -c /etc/oaf/config.toml selfcheck
 ```
 
+## OpenWrt / ImmortalWrt 安装
+
+已在 **ImmortalWrt 23.05.2 x86_64** 上实测：`dist/oafctl_0.1.0_x86_64.ipk`（gzipped-tar 包格式，opkg 直接可装）。
+
+```bash
+# 在 OpenWrt 上
+opkg install oafctl_0.1.0_x86_64.ipk
+oafctl -c /etc/oaf/config.toml status
+oafctl -c /etc/oaf/config.toml feature import feature.txt
+oafctl -c /etc/oaf/config.toml feature list
+```
+
+| 路径 | 说明 |
+|---|---|
+| `/usr/bin/oafctl` | x86_64 musl 静态二进制（无运行时依赖） |
+| `/etc/oaf/config.toml` | 配置（conffile，升级保留） |
+| `/etc/init.d/oafctl` | procd 服务（`oafctl run`） |
+| `/var/lib/oaf` | 流记录目录 |
+
+自行打包（Windows / 任意 Linux）：
+
+```bash
+cargo build --release --target x86_64-unknown-linux-musl
+powershell -File packaging/build-ipk.ps1
+# 产物：dist/oafctl_0.1.0_x86_64.ipk
+```
+
+> 包格式为 **gzipped tar**（内含 `./debian-binary`、`./data.tar.gz`、`./control.tar.gz`），与 ImmortalWrt/OpenWrt 的 opkg 兼容；打包脚本会显式写入 0755/0644 权限位。
+
 ## 特征库格式
 
 - 加密容器（XTEA-CTR + CRC-32）：见 [docs/FEATURE_DB_FORMAT.md](docs/FEATURE_DB_FORMAT.md)。
@@ -69,7 +98,8 @@ crates/oaf-core  领域逻辑（特征库、匹配器、规则、记录、pcap/�
 crates/oafctl    命令行前端（clap）
 docs/            规划与格式文档
 examples/        示例特征库、自定义签名、示例 pcap
-packaging/       systemd 服务单元
+packaging/       OpenWrt .ipk 打包脚本 + systemd 服务单元
+dist/            构建产物（OpenWrt .ipk）
 ```
 
 ## 许可
