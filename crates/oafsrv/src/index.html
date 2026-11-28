@@ -36,6 +36,7 @@
   input[type=checkbox] { width: 15px; height: 15px; }
   .muted { color: #8b949e; }
   .pill { display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: 12px; background: #ddf4e4; color: #116329; }
+  .appicon { width: 16px; height: 16px; vertical-align: -3px; margin-right: 5px; flex: none; }
   .empty { padding: 24px; text-align: center; color: #8b949e; }
 </style>
 </head>
@@ -149,6 +150,33 @@ function setMsg(t) { $('#msg').textContent = t; }
 function setAppMsg(t) { $('#appMsg').textContent = t; }
 function hashName(s) { let h = 0; for (const ch of String(s)) h = (h * 31 + ch.charCodeAt(0)) | 0; return Math.abs(h); }
 
+/* ---------------- 应用图标 ---------------- */
+// 品牌图标：name 关键字 -> SVG path（24x24）。留空时回退为字母头像。
+// 想给某个已知应用加真实 logo，在这里加一行即可，例如
+//   "wechat": "M8.69 4.79C4.44 4.79 1 7.66 1 11.2c0 2.03 1.15 3.83 2.94 5.02L3.4 18.5l2.78-1.02c.75.2 1.55.31 2.38.31 4.25 0 7.69-2.87 7.69-6.41S12.94 4.79 8.69 4.79z",
+const BRAND_ICONS = {
+};
+
+// 字母头像：按名称取首字符 + 由名称哈希决定颜色，纯内联 SVG，无外部请求。
+function avatarSvg(name) {
+  const s = String(name || '?').trim() || '?';
+  const ch = s[0].toUpperCase();
+  const hue = hashName(s) % 360;
+  return '<svg class="appicon" viewBox="0 0 32 32" aria-hidden="true">' +
+    '<rect width="32" height="32" rx="8" fill="hsl(' + hue + ',62%,45%)"/>' +
+    '<text x="16" y="23" font-size="19" font-weight="600" fill="#fff" text-anchor="middle">' + esc(ch) + '</text></svg>';
+}
+
+function iconFor(name) {
+  const key = String(name || '').toLowerCase();
+  for (const [k, d] of Object.entries(BRAND_ICONS)) {
+    if (key.includes(k)) {
+      return '<svg class="appicon" viewBox="0 0 24 24" aria-hidden="true"><path d="' + d + '" fill="currentColor"/></svg>';
+    }
+  }
+  return avatarSvg(name);
+}
+
 function showTab(name) {
   const review = name === 'review';
   const apps = name === 'apps';
@@ -226,7 +254,7 @@ function renderReview() {
       '<td>' + esc(c.proto) + '</td><td>' + esc(c.dport) + '</td>' +
       '<td>' + esc(c.host || '*') + '</td><td>' + esc(c.uri_prefix || '*') + '</td>' +
       '<td>' + esc(c.count) + '</td>' +
-      '<td title="' + esc(c.ai_reason || '') + '">' + (c.ai_app ? '<span class="pill">' + esc(c.ai_app) + '</span>' : '<span class="muted">—</span>') + '</td>' +
+      '<td title="' + esc(c.ai_reason || '') + '">' + (c.ai_app ? '<span class="pill">' + iconFor(c.ai_app) + esc(c.ai_app) + '</span>' : '<span class="muted">—</span>') + '</td>' +
       '<td>' + esc(c.ai_class || '—') + '</td>' +
       '<td>' + esc(c.ai_confidence ?? '—') + '</td>' +
       '<td><input id="appid_' + esc(c.id) + '" value="' + esc(appid) + '" size="6"></td>' +
@@ -334,7 +362,7 @@ async function loadApps() {
     tr.innerHTML =
       '<td><input type="checkbox" class="sel-app" data-id="' + esc(a.id) + '"></td>' +
       '<td>' + esc(a.id) + '</td><td>' + esc(a.class_id) + '</td>' +
-      '<td>' + esc(a.name) + '</td><td>' + esc(a.feature) + '</td>' +
+      '<td>' + iconFor(a.name) + esc(a.name) + '</td><td>' + esc(a.feature) + '</td>' +
       '<td><button onclick="editApp(' + a.id + ')">编辑</button> <button class="danger" onclick="delApp(' + a.id + ')">删除</button></td>';
     tb.appendChild(tr);
   }
