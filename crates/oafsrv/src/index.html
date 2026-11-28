@@ -605,15 +605,18 @@ document.addEventListener('mousemove', (e) => {
 
 document.addEventListener('mouseup', () => { dragSelect = null; });
 
-// 审核台自动刷新：仅当页面可见、审核台在前台、且用户没在表格里编辑时，每 5 秒拉一次
-setInterval(() => {
-  if (document.hidden) return;
-  const view = $('#view-review');
-  if (view && view.style.display === 'none') return;
-  const ae = document.activeElement;
-  if (ae && ae.closest && ae.closest('#tbl')) return; // 正在编辑，别覆盖输入
-  load();
-}, 5000);
+// 审核台自动刷新：间隔由服务端 OAFSRV_POLL_SECS 控制（默认 30，0 = 关闭）
+const POLL_MS = __POLL_MS__;
+if (POLL_MS > 0) {
+  setInterval(() => {
+    if (document.hidden) return;
+    const view = $('#view-review');
+    if (view && view.style.display === 'none') return;
+    const ae = document.activeElement;
+    if (ae && ae.closest && ae.closest('#tbl')) return; // 正在编辑，别覆盖输入
+    load();
+  }, POLL_MS);
+}
 
 load();
 </script>
