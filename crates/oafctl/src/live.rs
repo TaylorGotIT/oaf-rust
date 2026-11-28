@@ -153,6 +153,7 @@ pub fn run_capture(cfg: Config, db: FeatureDb) -> Result<()> {
     let mut last_push = now_secs();
     let mut streams = oaf_core::stream::StreamCache::new();
     let mut ipmap = oaf_core::ipmap::IpDomainCache::new();
+    let mut dns = oaf_core::dns::DnsCorrelator::new();
     let mut frags = FragmentCache::new();
     let report_interval = cfg.global.report_interval_secs.max(10);
     loop {
@@ -177,13 +178,24 @@ pub fn run_capture(cfg: Config, db: FeatureDb) -> Result<()> {
                     .and_then(|b| parse_raw_ip(b).ok().flatten());
                 if let Some(pkt) = parsed {
                     let src_mac = mac_of(&frame.data);
+                    // DNS responses teach (client, resolved IP) -> domain.
+                    if pkt.src_port == 53 {
+                        if let Some(msg) = oaf_core::dns::parse_dns(&pkt.payload) {
+                            dns.learn(&pkt.dst_ip, &msg, 0, now);
+                        }
+                    }
                     // Always feed the stream cache: it both reassembles split
                     // ClientHellos and remembers the host for later packets.
                     let sni = streams.feed(&pkt, now).or_else(|| pkt.host.clone());
                     if let Some(s) = &sni {
                         ipmap.observe(&pkt.dst_ip, s, now);
                     }
-                    let host = sni.or_else(|| ipmap.lookup(&pkt.dst_ip, now).map(str::to_string));
+                    let host = sni
+                        .or_else(|| ipmap.lookup(&pkt.dst_ip, now).map(str::to_string))
+                        .or_else(|| {
+                            dns.lookup(&pkt.src_ip, &pkt.dst_ip, now)
+                                .map(str::to_string)
+                        });
                     let ctx = MatchContext {
                         protocol: pkt.protocol,
                         dest_port: Some(pkt.dst_port),
@@ -238,6 +250,7 @@ pub fn run_capture(cfg: Config, db: FeatureDb) -> Result<()> {
             streams.expire(now);
             frags.expire(now);
             ipmap.expire(now);
+            dns.expire(now);
         }
         if now >= last_push + report_interval {
             if let Some(report) = unknown.take(&db) {
