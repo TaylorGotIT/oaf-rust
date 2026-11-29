@@ -119,36 +119,14 @@ systemctl --user status oafsrv
 
 签名：服务端第三参数传 64 位 hex 密钥后，manifest 带 HMAC-SHA256 签名；终端 `config set global.sign_key <同密钥>` 后 `feature sync` 会验签。
 
-## AI 初判（ai suggest）
+## AI 初判（仅服务端）
 
-用 OpenAI 兼容的 LLM 为未识别流生成候选签名，人工复核后入库：
+AI 能力只在签名服务端提供，CLI 不包含任何 AI 功能。
 
-```bash
-# 1. 导出未识别流
-oafctl -c /etc/oaf/config.toml report --pcap capture.pcap --out report.json
+**服务端全自动**：启动 `oafsrv` 时设置 `OAFSRV_AI_KEY`（可选 `OAFSRV_AI_ENDPOINT`/`OAFSRV_AI_MODEL`/`OAFSRV_AI_CA`/`OAFSRV_AI_INSECURE`），然后：
 
-# 2. LLM 生成建议
-export OAF_AI_KEY=sk-...
-oafctl -c /etc/oaf/config.toml ai suggest --report report.json --out suggestions.json
-
-# 或显式指定端点/模型/密钥
-oafctl ai suggest --report report.json \
-  --endpoint https://api.deepseek.com/v1/chat/completions \
-  --model deepseek-chat --api-key sk-...
-```
-
-每条输出含 `suggested_app / suggested_class / suggested_feature / confidence / feature_valid`。默认端点为 DeepSeek，密钥也可用 `--api-key`；HTTPS 需 `--features tls` 构建。
-
-直接对接签名服务器（拉候选 → LLM → 回填 `ai_*` → 高置信直接审核）：
-
-```bash
-oafctl ai suggest --server http://<server>:8700 \
-  --annotate --approve --min-confidence 0.8
-```
-
-`--annotate` 调 `POST /v1/annotate` 把建议写入候选（`ai_app/ai_class/ai_feature/ai_confidence`），`--approve` 对置信度达标的建议直接 `POST /v1/approve` 入库。
-
-**服务端全自动**（服务端自己调 LLM，无需 CLI）：启动 `oafsrv` 时设置 `OAFSRV_AI_KEY`（可选 `OAFSRV_AI_ENDPOINT`/`OAFSRV_AI_MODEL`/`OAFSRV_AI_CA`/`OAFSRV_AI_INSECURE`），然后 `POST /v1/analyze` 让服务端对未分析候选批量调 LLM 并回填 `ai_*`。
+- `POST /v1/analyze` —— 让服务端对未分析候选批量调 LLM 并回填 `ai_*`；
+- 控制台「AI 分析」「AI 补全图标」按钮走同一套服务端逻辑。
 
 ## OpenWrt / ImmortalWrt 安装
 
