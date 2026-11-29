@@ -322,6 +322,24 @@ pub fn run(cfg: &Config, db: &FeatureDb, queue: u16) -> Result<()> {
             return Ok(());
         }
         if let Some((verdict, pkt)) = q.process(cfg, db)? {
+            let now = now_secs();
+            // DNS responses teach (client, resolved IP) -> domain.
+            // Done *before* the local_ips / broadcast filters so the router's
+            // own DNS replies still populate the map.
+            if pkt.src_port == 53 {
+                if let Some(msg) = oaf_core::dns::parse_dns(&pkt.payload) {
+                    dns.learn(
+                        &pkt.dst_ip,
+                        &msg,
+                        cfg.global.dns_ttl_secs.min(u32::MAX as u64) as u32,
+                        now,
+                    );
+                }
+            }
+            // Broadcast / multicast is discovery noise, not app traffic.
+            if oaf_core::filter::is_broadcast_or_multicast(&pkt.dst_ip) {
+                continue;
+            }
             // Skip the router's own traffic (DNS, updates, sync).
             if cfg
                 .global
@@ -334,18 +352,6 @@ pub fn run(cfg: &Config, db: &FeatureDb, queue: u16) -> Result<()> {
             let blocked = matches!(verdict, Verdict::Block { .. });
             if blocked {
                 dropped += 1;
-            }
-            let now = now_secs();
-            // DNS responses teach (client, resolved IP) -> domain.
-            if pkt.src_port == 53 {
-                if let Some(msg) = oaf_core::dns::parse_dns(&pkt.payload) {
-                    dns.learn(
-                        &pkt.dst_ip,
-                        &msg,
-                        cfg.global.dns_ttl_secs.min(u32::MAX as u64) as u32,
-                        now,
-                    );
-                }
             }
             // Always feed the stream cache: it both reassembles split
             // ClientHellos and remembers the host for later packets.

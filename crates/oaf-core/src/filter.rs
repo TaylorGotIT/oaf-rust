@@ -69,9 +69,16 @@ pub fn service_port(_dst_ip: &str, src_port: u16, dst_port: u16) -> u16 {
     }
 }
 
-/// Last-resort classification by well-known TCP port, used when no feature
-/// matched and no host could be recovered.
+/// Last-resort classification by well-known port, used when no feature matched
+/// and no host could be recovered.
 pub fn port_fallback(proto: &str, port: u16) -> Option<(u32, &'static str)> {
+    if proto.eq_ignore_ascii_case("udp") {
+        return match port {
+            // QUIC is HTTP/3 over UDP 443.
+            443 => Some((910_028, "QUIC")),
+            _ => None,
+        };
+    }
     if !proto.eq_ignore_ascii_case("tcp") {
         return None;
     }
@@ -80,6 +87,17 @@ pub fn port_fallback(proto: &str, port: u16) -> Option<(u32, &'static str)> {
         443 | 8443 => Some((910_027, "HTTPS")),
         _ => None,
     }
+}
+
+/// Broadcast / multicast destinations: never worth recording as an app.
+pub fn is_broadcast_or_multicast(ip: &str) -> bool {
+    if let Ok(v4) = ip.parse::<std::net::Ipv4Addr>() {
+        return v4.is_broadcast() || v4.is_multicast();
+    }
+    if let Ok(v6) = ip.parse::<std::net::Ipv6Addr>() {
+        return v6.is_multicast();
+    }
+    false
 }
 
 #[cfg(test)]

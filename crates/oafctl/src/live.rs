@@ -184,17 +184,9 @@ pub fn run_capture(cfg: Config, db: FeatureDb) -> Result<()> {
                     .as_deref()
                     .and_then(|b| parse_raw_ip(b).ok().flatten());
                 if let Some(pkt) = parsed {
-                    // Skip the router's own traffic (DNS, updates, sync).
-                    if cfg
-                        .global
-                        .local_ips
-                        .iter()
-                        .any(|ip| ip == &pkt.src_ip || ip == &pkt.dst_ip)
-                    {
-                        continue;
-                    }
-                    let src_mac = mac_of(&frame.data);
                     // DNS responses teach (client, resolved IP) -> domain.
+                    // Done *before* the local_ips / broadcast filters so the
+                    // router's own DNS replies still populate the map.
                     if pkt.src_port == 53 {
                         if let Some(msg) = oaf_core::dns::parse_dns(&pkt.payload) {
                             dns.learn(
@@ -205,6 +197,20 @@ pub fn run_capture(cfg: Config, db: FeatureDb) -> Result<()> {
                             );
                         }
                     }
+                    // Broadcast / multicast is discovery noise, not app traffic.
+                    if oaf_core::filter::is_broadcast_or_multicast(&pkt.dst_ip) {
+                        continue;
+                    }
+                    // Skip the router's own traffic (DNS, updates, sync).
+                    if cfg
+                        .global
+                        .local_ips
+                        .iter()
+                        .any(|ip| ip == &pkt.src_ip || ip == &pkt.dst_ip)
+                    {
+                        continue;
+                    }
+                    let src_mac = mac_of(&frame.data);
                     // Always feed the stream cache: it both reassembles split
                     // ClientHellos and remembers the host for later packets.
                     let sni = streams.feed(&pkt, now).or_else(|| pkt.host.clone());
