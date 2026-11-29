@@ -575,21 +575,14 @@ async function batchDeleteApps() {
 }
 
 /* ---------------- 同步日志 ---------------- */
-// 版本号本身就是发布时刻的 Unix 秒，按本地时间精确到秒展示。
-function fmtTs(sec) {
-  const n = Number(sec);
-  if (!Number.isFinite(n) || n <= 0) return String(sec ?? '');
-  return new Date(n * 1000).toLocaleString('zh-CN', { hour12: false });
-}
-
 async function loadSyncs() {
   const rows = await (await fetch('/v1/syncs')).json();
   const tb = $('#syncTbl tbody'); tb.innerHTML = '';
   $('#syncEmpty').style.display = rows.length ? 'none' : 'block';
   for (const s of rows) {
-    const t = fmtTs(s.ts);
+    const t = new Date(s.ts * 1000).toLocaleString();
     const tr = document.createElement('tr');
-    tr.innerHTML = '<td>' + esc(t) + '</td><td>' + esc(s.ip) + '</td><td>' + esc(fmtTs(s.version)) + '</td><td>' + esc(s.user_agent || '') + '</td>';
+    tr.innerHTML = '<td>' + esc(t) + '</td><td>' + esc(s.ip) + '</td><td>' + esc(s.version) + '</td><td>' + esc(s.user_agent || '') + '</td>';
     tb.appendChild(tr);
   }
   if ($('#syncStat')) {
