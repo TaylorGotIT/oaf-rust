@@ -4,3 +4,4 @@ Cargo.lock.orig
 *.pdb
 .vscode/
 .idea/
+target/
