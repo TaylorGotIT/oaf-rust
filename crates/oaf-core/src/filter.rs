@@ -69,6 +69,19 @@ pub fn service_port(_dst_ip: &str, src_port: u16, dst_port: u16) -> u16 {
     }
 }
 
+/// Last-resort classification by well-known TCP port, used when no feature
+/// matched and no host could be recovered.
+pub fn port_fallback(proto: &str, port: u16) -> Option<(u32, &'static str)> {
+    if !proto.eq_ignore_ascii_case("tcp") {
+        return None;
+    }
+    match port {
+        80 | 8080 => Some((910_026, "HTTP")),
+        443 | 8443 => Some((910_027, "HTTPS")),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

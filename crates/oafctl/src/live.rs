@@ -197,7 +197,12 @@ pub fn run_capture(cfg: Config, db: FeatureDb) -> Result<()> {
                     // DNS responses teach (client, resolved IP) -> domain.
                     if pkt.src_port == 53 {
                         if let Some(msg) = oaf_core::dns::parse_dns(&pkt.payload) {
-                            dns.learn(&pkt.dst_ip, &msg, 0, now);
+                            dns.learn(
+                                &pkt.dst_ip,
+                                &msg,
+                                cfg.global.dns_ttl_secs.min(u32::MAX as u64) as u32,
+                                now,
+                            );
                         }
                     }
                     // Always feed the stream cache: it both reassembles split
@@ -243,6 +248,17 @@ pub fn run_capture(cfg: Config, db: FeatureDb) -> Result<()> {
                         None => appcache
                             .lookup(&pkt.src_ip, pkt.src_port, &pkt.dst_ip, pkt.dst_port, now)
                             .unwrap_or((0, "unknown".to_string())),
+                    };
+                    // Last resort: classify by well-known port.
+                    let (appid, app_name) = if appid == 0 {
+                        let sp =
+                            oaf_core::filter::service_port(&pkt.dst_ip, pkt.src_port, pkt.dst_port);
+                        match oaf_core::filter::port_fallback(&pkt.protocol.to_string(), sp) {
+                            Some((id, name)) => (id, name.to_string()),
+                            None => (appid, app_name),
+                        }
+                    } else {
+                        (appid, app_name)
                     };
                     let blocked = matches!(app_verdict(&cfg, app), Verdict::Block { .. });
                     let key = (

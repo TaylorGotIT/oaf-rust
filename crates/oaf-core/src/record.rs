@@ -320,6 +320,7 @@ impl RecordStore {
         if path.exists() {
             fs::remove_file(path)?;
         }
+        let _ = fs::remove_file(self.index_path());
         Ok(())
     }
 

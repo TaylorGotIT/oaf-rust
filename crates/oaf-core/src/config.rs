@@ -33,6 +33,10 @@ pub struct GlobalConfig {
     /// The device's own addresses. Traffic to/from these is the router itself
     /// (DNS, updates, sync) and is skipped: no matching, records or uploads.
     pub local_ips: Vec<String>,
+    /// Minimum lifetime of a DNS `(client, resolved IP) -> domain` binding, in
+    /// seconds. CDN addresses rarely change, so this may safely exceed the
+    /// record's own TTL. Default 3600 (1 hour).
+    pub dns_ttl_secs: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -102,6 +106,7 @@ impl Default for GlobalConfig {
             nfqueue_chain: "FORWARD".into(),
             report_interval_secs: 300,
             local_ips: Vec::new(),
+            dns_ttl_secs: 3600,
         }
     }
 }
