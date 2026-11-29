@@ -1,0 +1,1 @@
+{"timestamp":1,"src_mac":"AA","src_ip":"10.0.0.1","dst_ip":"1.2.3.4","dst_port":443,"protocol":"tcp","appid":1001,"app_name":"Chat","bytes":10,"blocked":false}

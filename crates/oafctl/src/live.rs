@@ -158,6 +158,7 @@ pub fn run_capture(cfg: Config, db: FeatureDb) -> Result<()> {
     let mut unknown = crate::push::UnknownCollector::new();
     let mut last_push = now_secs();
     let mut streams = oaf_core::stream::StreamCache::new();
+    let mut appcache = oaf_core::appcache::AppCache::new();
     let mut ipmap = oaf_core::ipmap::IpDomainCache::new();
     let mut dns = oaf_core::dns::DnsCorrelator::new();
     let mut frags = FragmentCache::new();
@@ -223,9 +224,26 @@ pub fn run_capture(cfg: Config, db: FeatureDb) -> Result<()> {
                         uri: pkt.uri.as_deref(),
                     };
                     let app = db.match_app(&ctx);
-                    let (appid, app_name) = app
-                        .map(|a| (a.appid, a.name.clone()))
-                        .unwrap_or((0, "unknown".to_string()));
+                    // Flow-level binding: a known flow also labels its return
+                    // direction, which carries no SNI/Host.
+                    let (appid, app_name) = match app {
+                        Some(a) => {
+                            let pair = (a.appid, a.name.clone());
+                            appcache.remember(
+                                &pkt.src_ip,
+                                pkt.src_port,
+                                &pkt.dst_ip,
+                                pkt.dst_port,
+                                pair.0,
+                                &pair.1,
+                                now,
+                            );
+                            pair
+                        }
+                        None => appcache
+                            .lookup(&pkt.src_ip, pkt.src_port, &pkt.dst_ip, pkt.dst_port, now)
+                            .unwrap_or((0, "unknown".to_string())),
+                    };
                     let blocked = matches!(app_verdict(&cfg, app), Verdict::Block { .. });
                     let key = (
                         pkt.src_ip.clone(),
