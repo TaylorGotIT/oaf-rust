@@ -132,6 +132,7 @@
     <button class="primary" onclick="aiIcons()">AI 补全图标</button>
     <button onclick="loadApps()">刷新</button>
     <span id="appMsg"></span>
+    <span id="appStat" class="muted"></span>
   </div>
   <div class="card">
     <table id="appTbl">
@@ -158,6 +159,7 @@
   <div class="bar">
     <button onclick="loadSyncs()">刷新</button>
     <span id="syncMsg"></span>
+    <span id="syncStat" class="muted"></span>
   </div>
   <div class="card">
     <table id="syncTbl">
@@ -516,6 +518,13 @@ function renderApps() {
     const arrow = th.querySelector('.arrow');
     if (arrow) arrow.textContent = active ? (appSortDir < 0 ? ' ▼' : ' ▲') : '';
   });
+  if ($('#appStat')) {
+    const pending = appRows.filter((a) => a.pending).length;
+    $('#appStat').textContent =
+      `共 ${appRows.length} 个应用` +
+      (pending ? `（待发布 ${pending}）` : '') +
+      (q ? `，筛选后 ${rows.length} 个` : '');
+  }
 }
 
 function editApp(id) {
@@ -566,15 +575,25 @@ async function batchDeleteApps() {
 }
 
 /* ---------------- 同步日志 ---------------- */
+// 版本号本身就是发布时刻的 Unix 秒，按本地时间精确到秒展示。
+function fmtTs(sec) {
+  const n = Number(sec);
+  if (!Number.isFinite(n) || n <= 0) return String(sec ?? '');
+  return new Date(n * 1000).toLocaleString('zh-CN', { hour12: false });
+}
+
 async function loadSyncs() {
   const rows = await (await fetch('/v1/syncs')).json();
   const tb = $('#syncTbl tbody'); tb.innerHTML = '';
   $('#syncEmpty').style.display = rows.length ? 'none' : 'block';
   for (const s of rows) {
-    const t = new Date(s.ts * 1000).toLocaleString();
+    const t = fmtTs(s.ts);
     const tr = document.createElement('tr');
-    tr.innerHTML = '<td>' + esc(t) + '</td><td>' + esc(s.ip) + '</td><td>' + esc(s.version) + '</td><td>' + esc(s.user_agent || '') + '</td>';
+    tr.innerHTML = '<td>' + esc(t) + '</td><td>' + esc(s.ip) + '</td><td>' + esc(fmtTs(s.version)) + '</td><td>' + esc(s.user_agent || '') + '</td>';
     tb.appendChild(tr);
+  }
+  if ($('#syncStat')) {
+    $('#syncStat').textContent = `共 ${rows.length} 条同步记录`;
   }
 }
 
