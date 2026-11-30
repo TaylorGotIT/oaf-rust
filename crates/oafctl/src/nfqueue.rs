@@ -334,6 +334,12 @@ pub fn run(cfg: &Config, db: &FeatureDb, queue: u16) -> Result<()> {
                         cfg.global.dns_ttl_secs.min(u32::MAX as u64) as u32,
                         now,
                     );
+                    // A local caching resolver (dnsmasq) answers the router, so
+                    // the per-client key never matches the LAN client: also feed
+                    // the global IP -> domain map.
+                    for ip in &msg.ips {
+                        ipmap.observe(ip, &msg.qname, now);
+                    }
                 }
             }
             // Broadcast / multicast is discovery noise, not app traffic.
@@ -397,6 +403,10 @@ pub fn run(cfg: &Config, db: &FeatureDb, queue: u16) -> Result<()> {
                     .lookup(&pkt.src_ip, pkt.src_port, &pkt.dst_ip, pkt.dst_port, now)
                     .unwrap_or((0, "unknown".to_string())),
             };
+            // Remember whether the flow was genuinely identified: the port
+            // fallback only labels the protocol, so a fallback result must
+            // still be offered to the review queue.
+            let unidentified = appid == 0;
             // Last resort: classify by well-known port.
             let (appid, app_name) = if appid == 0 {
                 let sp = oaf_core::filter::service_port(&pkt.dst_ip, pkt.src_port, pkt.dst_port);
@@ -423,7 +433,7 @@ pub fn run(cfg: &Config, db: &FeatureDb, queue: u16) -> Result<()> {
             });
             entry.bytes += pkt.payload.len() as u64 + 40;
             entry.blocked = entry.blocked || blocked;
-            if appid == 0 {
+            if unidentified {
                 unknown.add(
                     &pkt.protocol.to_string(),
                     pkt.dst_port,
@@ -445,9 +455,16 @@ pub fn run(cfg: &Config, db: &FeatureDb, queue: u16) -> Result<()> {
             }
         }
         if now >= last_push + report_interval {
+            let (seen, local, infra, no_host, queued) = unknown.counters();
+            if seen > 0 {
+                eprintln!(
+                    "oafd: report window: {seen} unidentified ({local} local, {infra} infra, {no_host} no host), {queued} queued"
+                );
+            }
             if let Some(report) = unknown.take(db) {
-                if let Err(e) = crate::push::push(cfg, &report) {
-                    eprintln!("oafd: report push failed: {e:#}");
+                match crate::push::push(cfg, &report) {
+                    Ok(()) => eprintln!("oafd: reported {} flows", report.flows.len()),
+                    Err(e) => eprintln!("oafd: report push failed: {e:#}"),
                 }
             }
             last_push = now;

@@ -16,11 +16,30 @@ use oaf_core::report::{build_report, Report, UnknownFlow};
 pub struct UnknownCollector {
     // (proto, dport, host) -> (count, bytes, first_seen, last_seen)
     map: BTreeMap<(String, u16, Option<String>), (u64, u64, u64, u64)>,
+    /// Unidentified flows offered so far (diagnostics).
+    seen: u64,
+    /// ... of which dropped because the destination is local/private.
+    local: u64,
+    /// ... of which dropped because the port is infrastructure.
+    infra: u64,
+    /// ... of which dropped because no host could be recovered.
+    without_host: u64,
 }
 
 impl UnknownCollector {
     pub fn new() -> Self {
         UnknownCollector::default()
+    }
+
+    /// `(offered, local, infra, without_host, queued)`, reset by [`take`].
+    pub fn counters(&self) -> (u64, u64, u64, u64, usize) {
+        (
+            self.seen,
+            self.local,
+            self.infra,
+            self.without_host,
+            self.map.len(),
+        )
     }
 
     /// Record one unidentified flow. `dst_ip` is the flow destination: a
@@ -35,12 +54,15 @@ impl UnknownCollector {
         bytes: u64,
         now: u64,
     ) {
+        self.seen += 1;
         // Loopback / link-local / broadcast are never application traffic.
         if is_local_ip(dst_ip) {
+            self.local += 1;
             return;
         }
         // Infrastructure protocols are already "known" (DHCP, DNS, NTP, ...).
         if is_infra_port(dport) {
+            self.infra += 1;
             return;
         }
         // Without a host, an ephemeral destination port is the inbound response
@@ -50,6 +72,7 @@ impl UnknownCollector {
         // A flow with no host cannot be turned into a signature: the port alone
         // (443/5060/...) is not reviewable, so never upload it.
         if host.is_none() {
+            self.without_host += 1;
             return;
         }
         let key = (
@@ -70,6 +93,10 @@ impl UnknownCollector {
     /// Drain the buffer into a `Report` (None when nothing was collected).
     pub fn take(&mut self, db: &FeatureDb) -> Option<Report> {
         if self.map.is_empty() {
+            self.seen = 0;
+            self.local = 0;
+            self.infra = 0;
+            self.without_host = 0;
             return None;
         }
         let flows = std::mem::take(&mut self.map)

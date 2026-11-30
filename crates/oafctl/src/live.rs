@@ -22,11 +22,15 @@ use oaf_core::rule::{app_verdict, Verdict};
 /// AF_PACKET raw-socket capture backend.
 pub struct LiveBackend {
     fd: libc::c_int,
+    /// When several interfaces are configured the socket stays unbound (so it
+    /// receives from every interface) and frames from other interfaces are
+    /// filtered out here.
+    allow: Option<Vec<i32>>,
 }
 
 impl LiveBackend {
-    /// Open a raw capture socket; `interface` empty = all interfaces.
-    pub fn open(interface: Option<&str>) -> Result<Self> {
+    /// Open a raw capture socket for `interfaces` (empty = every interface).
+    pub fn open(interfaces: &[String]) -> Result<Self> {
         unsafe {
             let proto = (libc::ETH_P_ALL as u16).to_be() as i32;
             let fd = libc::socket(libc::AF_PACKET, libc::SOCK_RAW, proto);
@@ -58,28 +62,51 @@ impl LiveBackend {
                 std::mem::size_of::<libc::c_int>() as libc::socklen_t,
             );
 
-            if let Some(name) = interface {
-                let cname = std::ffi::CString::new(name).context("bad interface name")?;
-                let ifindex = libc::if_nametoindex(cname.as_ptr());
-                if ifindex == 0 {
-                    libc::close(fd);
-                    bail!("unknown interface: {name}");
+            let mut allow: Option<Vec<i32>> = None;
+            match interfaces {
+                // Exactly one named interface: bind the socket to it.
+                [one] => {
+                    let cname =
+                        std::ffi::CString::new(one.as_str()).context("bad interface name")?;
+                    let ifindex = libc::if_nametoindex(cname.as_ptr());
+                    if ifindex == 0 {
+                        libc::close(fd);
+                        bail!("unknown interface: {one}");
+                    }
+                    let mut addr: libc::sockaddr_ll = std::mem::zeroed();
+                    addr.sll_family = libc::AF_PACKET as u16;
+                    addr.sll_protocol = (libc::ETH_P_ALL as u16).to_be();
+                    addr.sll_ifindex = ifindex as i32;
+                    let rc = libc::bind(
+                        fd,
+                        &addr as *const libc::sockaddr_ll as *const libc::sockaddr,
+                        std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t,
+                    );
+                    if rc < 0 {
+                        libc::close(fd);
+                        return Err(std::io::Error::last_os_error())
+                            .context("bind(AF_PACKET) failed");
+                    }
                 }
-                let mut addr: libc::sockaddr_ll = std::mem::zeroed();
-                addr.sll_family = libc::AF_PACKET as u16;
-                addr.sll_protocol = (libc::ETH_P_ALL as u16).to_be();
-                addr.sll_ifindex = ifindex as i32;
-                let rc = libc::bind(
-                    fd,
-                    &addr as *const libc::sockaddr_ll as *const libc::sockaddr,
-                    std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t,
-                );
-                if rc < 0 {
-                    libc::close(fd);
-                    return Err(std::io::Error::last_os_error()).context("bind(AF_PACKET) failed");
+                // Several interfaces: one socket cannot bind to more than one, so
+                // stay unbound and keep only frames from the configured set.
+                many if !many.is_empty() => {
+                    let mut idx = Vec::with_capacity(many.len());
+                    for name in many {
+                        let cname =
+                            std::ffi::CString::new(name.as_str()).context("bad interface name")?;
+                        let i = libc::if_nametoindex(cname.as_ptr());
+                        if i == 0 {
+                            libc::close(fd);
+                            bail!("unknown interface: {name}");
+                        }
+                        idx.push(i as i32);
+                    }
+                    allow = Some(idx);
                 }
+                _ => {}
             }
-            Ok(LiveBackend { fd })
+            Ok(LiveBackend { fd, allow })
         }
     }
 }
@@ -87,22 +114,40 @@ impl LiveBackend {
 impl CaptureBackend for LiveBackend {
     fn next_frame(&mut self) -> oaf_core::Result<Option<Frame>> {
         let mut buf = vec![0u8; 65536];
-        let n = unsafe { libc::recv(self.fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
-        if n < 0 {
-            let err = std::io::Error::last_os_error();
-            if matches!(
-                err.kind(),
-                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-            ) {
-                return Ok(None);
+        loop {
+            let mut addr: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
+            let mut alen = std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t;
+            let n = unsafe {
+                libc::recvfrom(
+                    self.fd,
+                    buf.as_mut_ptr() as *mut libc::c_void,
+                    buf.len(),
+                    0,
+                    &mut addr as *mut libc::sockaddr_ll as *mut libc::sockaddr,
+                    &mut alen,
+                )
+            };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) {
+                    return Ok(None);
+                }
+                return Err(err.into());
             }
-            return Err(err.into());
+            if let Some(allow) = &self.allow {
+                if !allow.contains(&addr.sll_ifindex) {
+                    continue; // frame from an interface we were not asked to watch
+                }
+            }
+            buf.truncate(n as usize);
+            return Ok(Some(Frame {
+                ts_sec: now_secs(),
+                data: buf,
+            }));
         }
-        buf.truncate(n as usize);
-        Ok(Some(Frame {
-            ts_sec: now_secs(),
-            data: buf,
-        }))
     }
 
     fn label(&self) -> &str {
@@ -137,8 +182,7 @@ type FlowKey = (String, String, u16, u16, String, u32);
 
 /// Run the live capture loop forever, flushing per-flow records every 10s.
 pub fn run_capture(cfg: Config, db: FeatureDb) -> Result<()> {
-    let iface = cfg.global.interfaces.first().map(|s| s.as_str());
-    let mut backend = LiveBackend::open(iface)?;
+    let mut backend = LiveBackend::open(&cfg.global.interfaces)?;
     let store = RecordStore::with_options(
         &cfg.record.data_path,
         cfg.record.enable,
@@ -148,7 +192,11 @@ pub fn run_capture(cfg: Config, db: FeatureDb) -> Result<()> {
     .with_index_interval(cfg.record.index_interval_secs);
     eprintln!(
         "oafd: live capture on {} ({} apps, record dir {})",
-        iface.unwrap_or("*"),
+        if cfg.global.interfaces.is_empty() {
+            "* (all interfaces)".to_string()
+        } else {
+            cfg.global.interfaces.join(",")
+        },
         db.app_count(),
         cfg.record.data_path
     );
@@ -156,6 +204,11 @@ pub fn run_capture(cfg: Config, db: FeatureDb) -> Result<()> {
     let mut flows: BTreeMap<FlowKey, Agg> = BTreeMap::new();
     let mut last_flush = now_secs();
     let mut unknown = crate::push::UnknownCollector::new();
+    let mut sni_hits = 0u64;
+    let mut ipmap_hits = 0u64;
+    let mut dns_hits = 0u64;
+    let mut no_host_hits = 0u64;
+    let mut tls_pkts = 0u64;
     let mut last_push = now_secs();
     let mut streams = oaf_core::stream::StreamCache::new();
     let mut appcache = oaf_core::appcache::AppCache::new();
@@ -195,6 +248,12 @@ pub fn run_capture(cfg: Config, db: FeatureDb) -> Result<()> {
                                 cfg.global.dns_ttl_secs.min(u32::MAX as u64) as u32,
                                 now,
                             );
+                            // A local caching resolver (dnsmasq) answers the
+                            // router, so the per-client key never matches the
+                            // LAN client: also feed the global IP -> domain map.
+                            for ip in &msg.ips {
+                                ipmap.observe(ip, &msg.qname, now);
+                            }
                         }
                     }
                     // Broadcast / multicast is discovery noise, not app traffic.
@@ -211,18 +270,30 @@ pub fn run_capture(cfg: Config, db: FeatureDb) -> Result<()> {
                         continue;
                     }
                     let src_mac = mac_of(&frame.data);
+                    // Count TLS handshake records so a broken SNI extraction is
+                    // distinguishable from "no handshakes on the wire".
+                    if pkt.payload.first() == Some(&0x16) && pkt.payload.get(1) == Some(&0x03) {
+                        tls_pkts += 1;
+                    }
                     // Always feed the stream cache: it both reassembles split
                     // ClientHellos and remembers the host for later packets.
                     let sni = streams.feed(&pkt, now).or_else(|| pkt.host.clone());
                     if let Some(s) = &sni {
                         ipmap.observe(&pkt.dst_ip, s, now);
                     }
-                    let host = sni
-                        .or_else(|| ipmap.lookup(&pkt.dst_ip, now).map(str::to_string))
-                        .or_else(|| {
-                            dns.lookup(&pkt.src_ip, &pkt.dst_ip, now)
-                                .map(str::to_string)
-                        });
+                    let host = if let Some(h) = sni {
+                        sni_hits += 1;
+                        Some(h)
+                    } else if let Some(h) = ipmap.lookup(&pkt.dst_ip, now) {
+                        ipmap_hits += 1;
+                        Some(h.to_string())
+                    } else if let Some(h) = dns.lookup(&pkt.src_ip, &pkt.dst_ip, now) {
+                        dns_hits += 1;
+                        Some(h.to_string())
+                    } else {
+                        no_host_hits += 1;
+                        None
+                    };
                     let ctx = MatchContext {
                         protocol: pkt.protocol,
                         dest_port: Some(oaf_core::filter::service_port(
@@ -255,6 +326,10 @@ pub fn run_capture(cfg: Config, db: FeatureDb) -> Result<()> {
                             .lookup(&pkt.src_ip, pkt.src_port, &pkt.dst_ip, pkt.dst_port, now)
                             .unwrap_or((0, "unknown".to_string())),
                     };
+                    // Remember whether the flow was genuinely identified: the
+                    // port fallback only labels the protocol, so a fallback
+                    // result must still be offered to the review queue.
+                    let unidentified = appid == 0;
                     // Last resort: classify by well-known port.
                     let (appid, app_name) = if appid == 0 {
                         let sp =
@@ -284,7 +359,7 @@ pub fn run_capture(cfg: Config, db: FeatureDb) -> Result<()> {
                     });
                     entry.bytes += pkt.payload.len() as u64 + 40; // ~wire size
                     entry.blocked = entry.blocked || blocked;
-                    if appid == 0 {
+                    if unidentified {
                         unknown.add(
                             &pkt.protocol.to_string(),
                             pkt.dst_port,
@@ -313,9 +388,20 @@ pub fn run_capture(cfg: Config, db: FeatureDb) -> Result<()> {
             dns.expire(now);
         }
         if now >= last_push + report_interval {
+            let (seen, local, infra, no_host, queued) = unknown.counters();
+            eprintln!(
+                "oafd: report window: {seen} unidentified ({local} local, {infra} infra, {no_host} no host), {queued} queued | host: sni {sni_hits}, ipmap {ipmap_hits} (size {}), dns {dns_hits}, none {no_host_hits}, tls pkts {tls_pkts}",
+                ipmap.len()
+            );
+            sni_hits = 0;
+            ipmap_hits = 0;
+            dns_hits = 0;
+            no_host_hits = 0;
+            tls_pkts = 0;
             if let Some(report) = unknown.take(&db) {
-                if let Err(e) = crate::push::push(&cfg, &report) {
-                    eprintln!("oafd: report push failed: {e:#}");
+                match crate::push::push(&cfg, &report) {
+                    Ok(()) => eprintln!("oafd: reported {} flows", report.flows.len()),
+                    Err(e) => eprintln!("oafd: report push failed: {e:#}"),
                 }
             }
             last_push = now;
