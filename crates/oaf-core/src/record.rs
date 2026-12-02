@@ -285,6 +285,21 @@ impl RecordStore {
     }
 }
 
+/// One `(client, app)` aggregate row.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClientAppStat {
+    /// Client address inside the LAN (the private side of the flow).
+    pub client: String,
+    /// Device MAC when it was observed (empty otherwise).
+    #[serde(default)]
+    pub mac: String,
+    pub appid: u32,
+    pub app_name: String,
+    pub flows: usize,
+    pub bytes: u64,
+    pub blocked_flows: usize,
+}
+
 /// In-memory per-bucket traffic index.
 ///
 /// On disk: `{"saved_at": <ts>, "buckets": {"<bucket>": {"<app>": [appid, flows, bytes, blocked]}}}`.
@@ -296,8 +311,13 @@ impl RecordStore {
 pub struct StatsIndex {
     #[serde(default)]
     pub saved_at: u64,
-    #[serde(default)]
     pub buckets: BTreeMap<u64, BTreeMap<String, [u64; 4]>>,
+    /// bucket → client IP → app → `[appid, flows, bytes, blocked]`.
+    #[serde(default)]
+    pub clients: BTreeMap<u64, BTreeMap<String, BTreeMap<String, [u64; 4]>>>,
+    /// Client IP → MAC, learnt from the outbound direction.
+    #[serde(default)]
+    pub client_macs: BTreeMap<String, String>,
 }
 
 impl StatsIndex {
@@ -329,6 +349,121 @@ impl StatsIndex {
         if rec.blocked {
             e[3] += 1;
         }
+
+        // Per-client view: attribute the flow to the LAN side, so outbound and
+        // return traffic of the same device land under one key.
+        if let Some(client) = Self::client_of(rec) {
+            let ce = self
+                .clients
+                .entry(b)
+                .or_default()
+                .entry(client.clone())
+                .or_default()
+                .entry(rec.app_name.clone())
+                .or_insert([rec.appid as u64, 0, 0, 0]);
+            ce[1] += 1;
+            ce[2] += rec.bytes;
+            if rec.blocked {
+                ce[3] += 1;
+            }
+            if !rec.src_mac.is_empty() && crate::filter::is_local_ip(&rec.src_ip) {
+                self.client_macs.insert(client, rec.src_mac.clone());
+            }
+        }
+    }
+
+    /// The LAN-side address of a record, if it has one.
+    fn client_of(rec: &FlowRecord) -> Option<String> {
+        if crate::filter::is_local_ip(&rec.src_ip) {
+            return Some(rec.src_ip.clone());
+        }
+        if crate::filter::is_local_ip(&rec.dst_ip) {
+            return Some(rec.dst_ip.clone());
+        }
+        None
+    }
+
+    /// Per `(client, app)` totals for `[since, until]`, largest traffic first.
+    ///
+    /// `app` and `client` filter case-insensitively (substring on the client so a
+    /// MAC fragment works too).
+    pub fn client_stats(
+        &self,
+        since: u64,
+        until: u64,
+        interval: u64,
+        app: Option<&str>,
+        client: Option<&str>,
+        limit: usize,
+    ) -> Option<Vec<ClientAppStat>> {
+        if interval == 0 || self.clients.is_empty() {
+            return None;
+        }
+        let end = if until > 0 {
+            until
+        } else {
+            FlowRecord::now_timestamp()
+        };
+        let fresh_until = if self.saved_at > 0 {
+            self.saved_at
+        } else {
+            self.clients.keys().next_back().copied().unwrap_or(0)
+        };
+        if fresh_until.saturating_add(interval * 2) < end {
+            return None;
+        }
+
+        let app_f = app.map(|a| a.to_ascii_lowercase());
+        let client_f = client.map(|c| c.to_ascii_lowercase());
+        let mut per: BTreeMap<(String, String), (u32, usize, u64, usize)> = BTreeMap::new();
+        for (b, by_client) in &self.clients {
+            if *b < since || (until > 0 && *b > until) {
+                continue;
+            }
+            for (ip, apps) in by_client {
+                let mac = self.client_macs.get(ip).map(String::as_str).unwrap_or("");
+                if let Some(f) = &client_f {
+                    let hit =
+                        ip.to_ascii_lowercase().contains(f) || mac.to_ascii_lowercase().contains(f);
+                    if !hit {
+                        continue;
+                    }
+                }
+                for (app_name, v) in apps {
+                    if let Some(f) = &app_f {
+                        if !app_name.to_ascii_lowercase().contains(f) {
+                            continue;
+                        }
+                    }
+                    let e =
+                        per.entry((ip.clone(), app_name.clone()))
+                            .or_insert((v[0] as u32, 0, 0, 0));
+                    e.1 += v[1] as usize;
+                    e.2 += v[2];
+                    e.3 += v[3] as usize;
+                }
+            }
+        }
+
+        let mut rows: Vec<ClientAppStat> = per
+            .into_iter()
+            .map(
+                |((client, app_name), (appid, flows, bytes, blocked))| ClientAppStat {
+                    mac: self.client_macs.get(&client).cloned().unwrap_or_default(),
+                    client,
+                    appid,
+                    app_name,
+                    flows,
+                    bytes,
+                    blocked_flows: blocked,
+                },
+            )
+            .collect();
+        rows.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.client.cmp(&b.client)));
+        if limit > 0 {
+            rows.truncate(limit);
+        }
+        Some(rows)
     }
 
     /// Drop buckets that lie entirely before `oldest` (records rotated away).
@@ -338,6 +473,15 @@ impl StatsIndex {
         }
         self.buckets
             .retain(|b, _| b.saturating_add(interval) >= oldest);
+        self.clients
+            .retain(|b, _| b.saturating_add(interval) >= oldest);
+        // Forget MACs of clients that no longer have any bucket.
+        let live: std::collections::BTreeSet<String> = self
+            .clients
+            .values()
+            .flat_map(|m| m.keys().cloned())
+            .collect();
+        self.client_macs.retain(|ip, _| live.contains(ip));
     }
 
     pub fn is_empty(&self) -> bool {
@@ -506,6 +650,60 @@ mod tests {
         idx.prune(3_000, 600);
         assert_eq!(idx.buckets.len(), 1);
         assert!(idx.buckets.contains_key(&3_600));
+    }
+
+    #[test]
+    fn client_stats_group_by_client_and_app() {
+        let mut idx = StatsIndex::default();
+
+        let mut a = rec(7, "Chat", "aa:bb", 100, false);
+        a.timestamp = 1_000;
+        a.src_ip = "192.168.1.10".into();
+        a.dst_ip = "1.1.1.1".into();
+        idx.add(&a, 600);
+
+        let mut b = rec(8, "Video", "cc:dd", 500, false);
+        b.timestamp = 1_100;
+        b.src_ip = "192.168.1.11".into();
+        b.dst_ip = "2.2.2.2".into();
+        idx.add(&b, 600);
+
+        // Return direction of the first flow lands on the same client.
+        let mut c = rec(7, "Chat", "", 100, false);
+        c.timestamp = 1_150;
+        c.src_ip = "1.1.1.1".into();
+        c.dst_ip = "192.168.1.10".into();
+        idx.add(&c, 600);
+        idx.saved_at = 1_200;
+
+        let rows = idx.client_stats(0, 1_200, 600, None, None, 10).unwrap();
+        assert_eq!(rows.len(), 2);
+        let chat = rows.iter().find(|r| r.app_name == "Chat").unwrap();
+        assert_eq!(chat.client, "192.168.1.10");
+        assert_eq!(chat.flows, 2);
+        assert_eq!(chat.bytes, 200);
+        assert_eq!(chat.mac, "aa:bb");
+
+        // App and client filters.
+        assert_eq!(
+            idx.client_stats(0, 1_200, 600, Some("vid"), None, 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            idx.client_stats(0, 1_200, 600, None, Some("192.168.1.11"), 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        // MAC fragment works too.
+        assert_eq!(
+            idx.client_stats(0, 1_200, 600, None, Some("cc:dd"), 10)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     fn rec(appid: u32, name: &str, mac: &str, bytes: u64, blocked: bool) -> FlowRecord {

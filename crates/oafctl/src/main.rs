@@ -341,6 +341,26 @@ enum RecordSub {
         #[arg(long)]
         hours: Option<u64>,
     },
+    /// Per-user (LAN client) traffic: which device used which app the most.
+    Users {
+        #[arg(long)]
+        since: Option<u64>,
+        #[arg(long)]
+        until: Option<u64>,
+        #[arg(long)]
+        days: Option<u64>,
+        #[arg(long)]
+        hours: Option<u64>,
+        /// Only rows whose app name contains this text.
+        #[arg(long)]
+        app: Option<String>,
+        /// Only rows for this client (IP, or a MAC fragment).
+        #[arg(long)]
+        client: Option<String>,
+        /// Keep only the top N rows by traffic (0 = all).
+        #[arg(long, default_value_t = 20)]
+        top: usize,
+    },
     /// Delete all records.
     Clear,
 }
@@ -1026,6 +1046,61 @@ fn cmd_record(cli: &Cli, cmd: &RecordSub) -> anyhow::Result<()> {
                 stats.total_flows,
                 human_bytes(stats.total_bytes)
             );
+        }
+        RecordSub::Users {
+            since,
+            until,
+            days,
+            hours,
+            app,
+            client,
+            top,
+        } => {
+            let (s, u) = record_window(*since, *until, *days, *hours);
+            let interval = store.index_interval();
+            // Prefer the index; fall back to a scan when it is missing or stale.
+            let mut idx = oaf_core::record::StatsIndex::from_json(
+                &fs::read_to_string(store.index_path()).unwrap_or_default(),
+            );
+            let mut rows =
+                idx.client_stats(s, u, interval, app.as_deref(), client.as_deref(), *top);
+            if rows.is_none() {
+                idx = oaf_core::record::StatsIndex::default();
+                for r in store.read_range(s, u)? {
+                    idx.add(&r, interval);
+                }
+                idx.saved_at = 0;
+                rows = idx.client_stats(s, u, interval, app.as_deref(), client.as_deref(), *top);
+            }
+            let rows = rows.unwrap_or_default();
+            if matches!(cli.output, OutputFormat::Json) {
+                print(cli, &serde_json::to_value(&rows)?);
+            } else {
+                println!(
+                    "{:<22} {:<20} {:<24} {:>8} {:>11}",
+                    "client", "mac", "app", "flows", "traffic"
+                );
+                println!("{}", "-".repeat(90));
+                for r in &rows {
+                    println!(
+                        "{:<22} {:<20} {:<24} {:>8} {:>11}",
+                        r.client,
+                        if r.mac.is_empty() { "-" } else { &r.mac },
+                        r.app_name,
+                        r.flows,
+                        human_bytes(r.bytes)
+                    );
+                }
+                let clients: std::collections::BTreeSet<&str> =
+                    rows.iter().map(|r| r.client.as_str()).collect();
+                let total: u64 = rows.iter().map(|r| r.bytes).sum();
+                println!(
+                    "共 {} 行 / {} 个客户端，合计 {}",
+                    rows.len(),
+                    clients.len(),
+                    human_bytes(total)
+                );
+            }
         }
         RecordSub::Clear => {
             store.clear()?;
