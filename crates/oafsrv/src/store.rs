@@ -15,7 +15,7 @@ use oaf_core::feature::crypto::encrypt_feature_file;
 use oaf_core::feature::db::FeatureDb;
 use oaf_core::feature::format::{feature_to_text, parse_feature_text};
 use oaf_core::hash::{hex, hmac_sha256, sha256};
-use oaf_core::model::App;
+use oaf_core::model::{App, Protocol};
 use oaf_core::report::Report;
 
 use crate::ai::AiConfig;
@@ -179,6 +179,38 @@ impl Store {
         hex(&sha256(key.as_bytes()))[..16].to_string()
     }
 
+    /// Registrable domain of `host` (`rr4---sn-x.googlevideo.com` → `googlevideo.com`).
+    ///
+    /// Signatures match on label boundaries, so one entry per registrable domain
+    /// covers every CDN edge hostname instead of filling the library with one
+    /// row per edge node. IP literals and single labels are returned unchanged.
+    pub fn base_domain(host: &str) -> String {
+        let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if h.is_empty() || h.parse::<std::net::IpAddr>().is_ok() {
+            return h;
+        }
+        let labels: Vec<&str> = h.split('.').collect();
+        if labels.len() <= 2 {
+            return h;
+        }
+        // Two-label public suffixes where the registrable part is 3 labels.
+        const TWO_LEVEL: &[&str] = &[
+            "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "co.uk", "org.uk", "ac.uk", "co.jp",
+            "ne.jp", "com.au", "net.au", "com.tw", "com.hk", "com.sg", "com.br", "co.kr", "com.mx",
+            "com.tr", "com.ru", "com.my", "co.in", "com.ar",
+        ];
+        let last2 = labels[labels.len() - 2..].join(".");
+        let take = if TWO_LEVEL.contains(&last2.as_str()) {
+            3
+        } else {
+            2
+        };
+        if labels.len() < take {
+            return h;
+        }
+        labels[labels.len() - take..].join(".")
+    }
+
     fn suggested_feature(proto: &str, dport: u16, host: Option<&str>, uri: Option<&str>) -> String {
         let h = host.unwrap_or("*");
         let u = uri.unwrap_or("*");
@@ -187,6 +219,54 @@ impl Store {
         } else {
             format!("{proto}:{dport}:{h}:{u}:*")
         }
+    }
+
+    /// Rewrite a feature spec before it enters the library:
+    ///
+    /// * each domain is reduced to its registrable form, so one entry covers a
+    ///   whole CDN instead of one row per edge hostname;
+    /// * a `:443:` domain signature is emitted for both TCP and UDP, because
+    ///   HTTP/3 (QUIC) serves the same application;
+    /// * duplicates are dropped.
+    fn canonical_feature(text: &str) -> Result<String> {
+        let mut out: Vec<String> = Vec::new();
+        for part in text.split(',') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            let mut f = parse_feature_text(part).context("invalid feature spec")?;
+            if let Some(d) = f.domain.clone() {
+                if !d.is_empty() && d != "*" {
+                    f.domain = Some(Self::base_domain(&d));
+                }
+            }
+            let main = feature_to_text(&f).map_err(|e| anyhow::anyhow!("{e}"))?;
+            if !out.contains(&main) {
+                out.push(main);
+            }
+            let has_domain = f
+                .domain
+                .as_deref()
+                .map(|d| !d.is_empty() && d != "*")
+                .unwrap_or(false);
+            let on_443 = f.dest_port.map(|p| p.contains(443)).unwrap_or(false);
+            if has_domain && on_443 {
+                let mut alt = f.clone();
+                alt.protocol = match f.protocol {
+                    Protocol::Tcp => Protocol::Udp,
+                    Protocol::Udp => Protocol::Tcp,
+                };
+                let alt_text = feature_to_text(&alt).map_err(|e| anyhow::anyhow!("{e}"))?;
+                if !out.contains(&alt_text) {
+                    out.push(alt_text);
+                }
+            }
+        }
+        if out.is_empty() {
+            bail!("feature spec has no usable entries");
+        }
+        Ok(out.join(","))
     }
 
     /// Hosts pointing at an intranet address (`192.168.1.5:8700`, `[fd00::1]:80`)
@@ -327,11 +407,114 @@ impl Store {
                     if host.is_empty() || host == "*" {
                         continue;
                     }
-                    set.insert((parts[0].trim().to_ascii_lowercase(), dport, host));
+                    set.insert((
+                        parts[0].trim().to_ascii_lowercase(),
+                        dport,
+                        Self::base_domain(&host),
+                    ));
                 }
             }
         }
         set
+    }
+
+    /// Rewrite `base.txt` and `pending.txt`, merging CDN hostnames into their
+    /// registrable domain and adding the missing transport for `:443:` entries.
+    /// Candidates that the merged library already covers are dropped.
+    /// Returns `(features_before, features_after, candidates_pruned)`.
+    pub fn merge_library(&self) -> Result<(usize, usize, usize)> {
+        let mut before = 0usize;
+        let mut after = 0usize;
+        for name in ["base.txt", "pending.txt"] {
+            let path = self.dir.join(name);
+            if !path.exists() {
+                continue;
+            }
+            let text = fs::read_to_string(&path)?;
+            let (rewritten, b, a) = Self::merge_feature_lines(&text);
+            before += b;
+            after += a;
+            if rewritten != text {
+                fs::write(&path, rewritten)?;
+            }
+        }
+
+        // The library now answers for whole domains, so candidates that used to
+        // be distinct edge hostnames are already covered and no longer need a
+        // review slot.
+        let approved = self.approved_flow_keys();
+        let mut map = self.load_candidates()?;
+        let before_len = map.len();
+        map.retain(|_, c| {
+            let Some(host) = c.host.as_deref() else {
+                return true;
+            };
+            let key = (
+                c.proto.to_ascii_lowercase(),
+                c.dport,
+                Self::base_domain(host),
+            );
+            !approved.contains(&key)
+        });
+        let pruned = before_len - map.len();
+        if pruned > 0 {
+            self.save_candidates(&map)?;
+        }
+        Ok((before, after, pruned))
+    }
+
+    fn merge_feature_lines(text: &str) -> (String, usize, usize) {
+        let mut head = String::new();
+        let (mut before, mut after) = (0usize, 0usize);
+        // One library row per approved candidate means the same app can appear
+        // many times; group by (appid, class, name) so they collapse into one.
+        let mut groups: Vec<(String, String, String, Vec<String>)> = Vec::new();
+        let mut index: BTreeMap<(String, String, String), usize> = BTreeMap::new();
+
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if !trimmed.starts_with("app ") {
+                head.push_str(line);
+                head.push('\n');
+                continue;
+            }
+            let mut it = trimmed.splitn(5, char::is_whitespace);
+            let _ = it.next();
+            let id = it.next().unwrap_or("0").to_string();
+            let class = it.next().unwrap_or("0").to_string();
+            let name = it.next().unwrap_or("unnamed").to_string();
+            let feats = it.next().unwrap_or("");
+            for f in feats.split(',') {
+                let f = f.trim();
+                if f.is_empty() {
+                    continue;
+                }
+                before += 1;
+                let key = (id.clone(), class.clone(), name.clone());
+                let idx = *index.entry(key).or_insert_with(|| {
+                    groups.push((id.clone(), class.clone(), name.clone(), Vec::new()));
+                    groups.len() - 1
+                });
+                groups[idx].3.push(f.to_string());
+            }
+        }
+
+        let mut body = String::new();
+        for (id, class, name, feats) in groups {
+            let joined = feats.join(",");
+            match Self::canonical_feature(&joined) {
+                Ok(merged) => {
+                    after += merged.split(',').count();
+                    body.push_str(&format!("app {id} {class} {name} {merged}\n"));
+                }
+                Err(_) => {
+                    // Keep unparseable entries untouched rather than dropping them.
+                    after += feats.len();
+                    body.push_str(&format!("app {id} {class} {name} {joined}\n"));
+                }
+            }
+        }
+        (format!("{head}{body}"), before, after)
     }
 
     /// Append a report and merge its flows into the candidate set.
@@ -346,13 +529,16 @@ impl Store {
         let mut map = self.load_candidates()?;
         let approved = self.approved_flow_keys();
         for flow in &report.flows {
+            // Collapse CDN edge hostnames to their registrable domain, so one
+            // candidate covers `rr1---sn-x.googlevideo.com`, `rr2---...`, ...
+            let host = flow
+                .host
+                .as_deref()
+                .map(Self::base_domain)
+                .filter(|h| !h.is_empty());
             // Already approved/published: never re-enter the review queue.
-            if let Some(host) = flow.host.as_deref() {
-                let key = (
-                    flow.proto.to_ascii_lowercase(),
-                    flow.dport,
-                    host.to_ascii_lowercase(),
-                );
+            if let Some(h) = host.as_deref() {
+                let key = (flow.proto.to_ascii_lowercase(), flow.dport, h.to_string());
                 if approved.contains(&key) {
                     continue;
                 }
@@ -360,21 +546,21 @@ impl Store {
             let id = Self::candidate_id(
                 &flow.proto,
                 flow.dport,
-                flow.host.as_deref(),
+                host.as_deref(),
                 flow.uri_prefix.as_deref(),
                 flow.payload_fingerprint.as_deref(),
             );
             let suggested = Self::suggested_feature(
                 &flow.proto,
                 flow.dport,
-                flow.host.as_deref(),
+                host.as_deref(),
                 flow.uri_prefix.as_deref(),
             );
             let entry = map.entry(id.clone()).or_insert_with(|| Candidate {
                 id,
                 proto: flow.proto.clone(),
                 dport: flow.dport,
-                host: flow.host.clone(),
+                host: host.clone(),
                 uri_prefix: flow.uri_prefix.clone(),
                 payload_fingerprint: flow.payload_fingerprint.clone(),
                 suggested_feature: suggested,
@@ -425,13 +611,14 @@ impl Store {
             bail!("app name must not be empty");
         }
         parse_feature_text(&req.feature).context("invalid feature spec")?;
+        let feature = Self::canonical_feature(&req.feature)?;
         // appid 0 means "assign automatically from the app name".
         let appid = if req.appid == 0 {
             Self::auto_appid(&name)
         } else {
             req.appid
         };
-        let line = format!("app {} {} {} {}\n", appid, req.class_id, name, req.feature);
+        let line = format!("app {} {} {} {}\n", appid, req.class_id, name, feature);
         // Never append the same signature twice (e.g. re-approving a flow).
         let existing = fs::read_to_string(self.dir.join("pending.txt")).unwrap_or_default();
         if !existing.lines().any(|l| l.trim() == line.trim()) {
@@ -752,5 +939,61 @@ impl Store {
         all.reverse();
         all.truncate(limit);
         Ok(all)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base_domain_collapses_cdn_hosts() {
+        assert_eq!(
+            Store::base_domain("rr4---sn-i3b7knsd.googlevideo.com"),
+            "googlevideo.com"
+        );
+        assert_eq!(Store::base_domain("www.youtube.com"), "youtube.com");
+        assert_eq!(Store::base_domain("yt3.ggpht.com"), "ggpht.com");
+        assert_eq!(Store::base_domain("i.ytimg.com"), "ytimg.com");
+        // Two-label public suffixes keep three labels.
+        assert_eq!(Store::base_domain("a.b.example.com.cn"), "example.com.cn");
+        // Already registrable / IP literals are untouched.
+        assert_eq!(Store::base_domain("youtube.com"), "youtube.com");
+        assert_eq!(Store::base_domain("192.168.1.5"), "192.168.1.5");
+    }
+
+    #[test]
+    fn canonical_feature_merges_domain_and_adds_both_transports() {
+        let out = Store::canonical_feature("tcp:443:rr1---sn-x.googlevideo.com:*:*").unwrap();
+        assert_eq!(
+            out,
+            "tcp:443:googlevideo.com:*:*,udp:443:googlevideo.com:*:*"
+        );
+
+        // A UDP signature also grows its TCP twin.
+        let out = Store::canonical_feature("udp:443:www.youtube.com:*:*").unwrap();
+        assert_eq!(out, "udp:443:youtube.com:*:*,tcp:443:youtube.com:*:*");
+
+        // Non-443 ports keep a single transport.
+        let out = Store::canonical_feature("tcp:80:www.baidu.com:*:*").unwrap();
+        assert_eq!(out, "tcp:80:baidu.com:*:*");
+
+        // Port-only signatures are not duplicated across transports.
+        let out = Store::canonical_feature("tcp:443:*:*:*").unwrap();
+        assert_eq!(out, "tcp:443:*:*:*");
+    }
+
+    #[test]
+    fn merging_lines_reduces_feature_count() {
+        let text = "version 9\napp 900001 0 YouTube tcp:443:www.youtube.com:*:*\napp 900001 0 YouTube udp:443:rr1---sn-a.googlevideo.com:*:*\napp 900001 0 YouTube tcp:443:rr2---sn-b.googlevideo.com:*:*\n";
+        let (out, before, after) = Store::merge_feature_lines(text);
+        assert_eq!(before, 3);
+        // youtube.com (tcp+udp) + googlevideo.com (tcp+udp)
+        assert_eq!(after, 4);
+        assert!(
+            out.contains("app 900001 0 YouTube tcp:443:youtube.com:*:*,udp:443:youtube.com:*:*")
+        );
+        assert!(out.contains("googlevideo.com"));
+        assert!(!out.contains("rr1---sn-a"));
     }
 }

@@ -51,6 +51,22 @@ fn payload_byte_matches(payload: &[u8], pm: PayloadMatch) -> bool {
     payload[idx as usize] == pm.value
 }
 
+/// Does `host` belong to `domain`?
+///
+/// A signature stores a domain (usually the registrable one, e.g. `googlevideo.com`)
+/// and must match that domain and all of its subdomains — but not a longer name
+/// that merely *ends* with the same characters (`notgooglevideo.com`). Comparing
+/// on label boundaries keeps one CDN entry usable for every edge hostname
+/// (`rr3---sn-x.googlevideo.com`) without over-matching.
+pub fn domain_matches(host: &str, domain: &str) -> bool {
+    if host == domain {
+        return true;
+    }
+    host.len() > domain.len()
+        && host.ends_with(domain)
+        && host.as_bytes()[host.len() - domain.len() - 1] == b'.'
+}
+
 /// A feature matches when every populated constraint matches (AND semantics).
 pub fn feature_matches(feature: &Feature, ctx: &MatchContext<'_>) -> bool {
     if feature.protocol != ctx.protocol {
@@ -65,7 +81,7 @@ pub fn feature_matches(feature: &Feature, ctx: &MatchContext<'_>) -> bool {
     if let Some(domain) = &feature.domain {
         if !domain.is_empty() {
             let host = ctx.host().to_ascii_lowercase();
-            if host.is_empty() || !host.contains(&domain.to_ascii_lowercase()) {
+            if host.is_empty() || !domain_matches(&host, &domain.to_ascii_lowercase()) {
                 return false;
             }
         }
@@ -141,6 +157,19 @@ mod tests {
             ..ctx.clone()
         };
         assert!(!feature_matches(&f, &wrong_host));
+    }
+
+    #[test]
+    fn domain_matches_subdomains_only() {
+        assert!(domain_matches("www.youtube.com", "youtube.com"));
+        assert!(domain_matches("youtube.com", "youtube.com"));
+        assert!(domain_matches(
+            "rr4---sn-i3b7knsd.googlevideo.com",
+            "googlevideo.com"
+        ));
+        // Must not match a longer name that merely shares the suffix.
+        assert!(!domain_matches("notyoutube.com", "youtube.com"));
+        assert!(!domain_matches("example.com.evil.org", "example.com"));
     }
 
     #[test]

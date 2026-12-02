@@ -77,6 +77,7 @@ fn route(store: &Mutex<Store>, req: http::Request) -> http::Response {
         ("POST", "/v1/apps") => upsert_app(&store, &req.body),
         ("POST", "/v1/apps/delete") => delete_app(&store, &req.body),
         ("POST", "/v1/publish") => publish(&store),
+        ("POST", "/v1/features/merge") => merge_features(&store),
         ("GET", "/v1/manifest") => manifest(&store),
         ("GET", "/v1/feature.bin") => feature_bin(&store, &req.peer, req.user_agent.as_deref()),
         ("GET", "/v1/syncs") => syncs(&store),
@@ -97,6 +98,24 @@ fn ingest(store: &Store, body: &[u8]) -> http::Response {
 fn candidates(store: &Store) -> http::Response {
     match store.candidates() {
         Ok(v) => ok(json!(v)),
+        Err(e) => err(500, &format!("{e}")),
+    }
+}
+
+/// Collapse CDN hostnames in the library into registrable domains and add the
+/// missing transport for `:443:` signatures.
+fn merge_features(store: &Store) -> http::Response {
+    match store.merge_library() {
+        Ok((before, after, pruned)) => {
+            let published = store.publish().ok().map(|m| m.app_count);
+            ok(json!({
+                "ok": true,
+                "features_before": before,
+                "features_after": after,
+                "candidates_pruned": pruned,
+                "apps": published,
+            }))
+        }
         Err(e) => err(500, &format!("{e}")),
     }
 }

@@ -130,6 +130,7 @@
     <input id="appq" placeholder="查询 appid / 应用名 / 特征" size="22" oninput="renderApps()">
     <button class="danger" onclick="batchDeleteApps()">批量删除</button>
     <button class="primary" onclick="aiIcons()">AI 补全图标</button>
+    <button class="ok" onclick="mergeFeatures()" title="把同一 CDN 的多个主机名合并成主域名，并给 443 补上 TCP/UDP 两种协议">合并 CDN 条目</button>
     <button onclick="loadApps()">刷新</button>
     <span id="appMsg"></span>
     <span id="appStat" class="muted"></span>
@@ -475,6 +476,26 @@ async function loadApps() {
   await loadIcons();
   appRows = await (await fetch('/v1/apps')).json();
   renderApps();
+}
+
+// Merge CDN edge hostnames into their registrable domain, and add the missing
+// transport (TCP/UDP) for :443: signatures.
+async function mergeFeatures() {
+  if (!confirm('合并特征库里的 CDN 条目？\n\n· 同一主域名的多个主机名会合成一条\n· 443 端口会自动补上 TCP/UDP 两种协议\n· 合并后会自动发布新版本')) return;
+  const msg = $('#appMsg');
+  msg.textContent = '合并中…';
+  try {
+    const r = await fetch('/v1/features/merge', { method: 'POST' });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    msg.textContent =
+      `✓ 合并完成：特征 ${d.features_before} → ${d.features_after} 条` +
+      (d.candidates_pruned ? `，清理已被覆盖的候选 ${d.candidates_pruned} 条` : '') +
+      (d.apps != null ? `，已发布 ${d.apps} 个应用` : '');
+    await loadApps();
+  } catch (e) {
+    msg.textContent = '合并失败：' + e.message;
+  }
 }
 
 function renderApps() {
