@@ -1,0 +1,33 @@
+# syntax=docker/dockerfile:1
+#
+# Gateway client image.
+#
+# The engine captures raw packets and (optionally) enforces verdicts through
+# NFQUEUE, so it needs host networking plus NET_RAW / NET_ADMIN:
+#
+#   docker run -d --name oafctl \
+#     --network host --cap-add NET_RAW --cap-add NET_ADMIN \
+#     -v /etc/oaf:/etc/oaf -v /var/lib/oaf:/var/lib/oaf \
+#     oaf-rust-client -c /etc/oaf/config.toml run
+#
+# Building the kernel-side NFQUEUE rule also needs iptables/nftables, which are
+# baked into the image.
+
+FROM rust:1-bookworm AS build
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+RUN cargo build --release -p oafctl --features tls
+
+FROM debian:bookworm-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+         ca-certificates iproute2 iptables nftables \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=build /src/target/release/oafctl /usr/local/bin/oafctl
+RUN mkdir -p /etc/oaf /var/lib/oaf
+
+VOLUME ["/etc/oaf", "/var/lib/oaf"]
+ENTRYPOINT ["/usr/local/bin/oafctl"]
+CMD ["--help"]

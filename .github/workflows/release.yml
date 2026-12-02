@@ -1,0 +1,124 @@
+# Release pipeline: builds static Linux binaries, the OpenWrt package, the
+# container images, and publishes a GitHub Release with all of them attached.
+#
+#   git tag -a v0.4.72 -m "..." && git push origin v0.4.72
+#
+# Images are published to the GitHub Container Registry:
+#   ghcr.io/<owner>/oaf-rust-server:<version>  (also :latest)
+#   ghcr.io/<owner>/oaf-rust-client:<version>  (also :latest)
+
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  CARGO_TERM_COLOR: always
+  TARGET: x86_64-unknown-linux-musl
+
+jobs:
+  binaries:
+    name: Linux binaries + OpenWrt package
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install musl toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools perl
+          rustup target add "$TARGET"
+
+      - name: Build oafctl (static, TLS)
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: cargo build --release --locked -p oafctl --features tls --target "$TARGET"
+
+      - name: Build oafsrv (static, TLS)
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: cargo build --release --locked -p oafsrv --features tls --target "$TARGET"
+
+      - name: Package release assets
+        run: |
+          set -eu
+          VERSION="${GITHUB_REF_NAME#v}"
+          rm -rf dist && mkdir -p dist
+          sh packaging/build-ipk.sh "target/$TARGET/release/oafctl" "$VERSION"
+
+          cd "target/$TARGET/release"
+          tar -czf "$GITHUB_WORKSPACE/dist/oafctl_${VERSION}_x86_64-linux.tar.gz" oafctl
+          tar -czf "$GITHUB_WORKSPACE/dist/oafsrv_${VERSION}_x86_64-linux.tar.gz" oafsrv
+
+          cd "$GITHUB_WORKSPACE/dist"
+          sha256sum ./* > "SHA256SUMS-${VERSION}.txt"
+          ls -l
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+
+  docker:
+    name: Container images
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compute lowercase image namespace
+        run: |
+          OWNER="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
+          echo "IMAGE_NS=ghcr.io/${OWNER}" >> "$GITHUB_ENV"
+          echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push server image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.server
+          push: true
+          tags: |
+            ${{ env.IMAGE_NS }}/oaf-rust-server:${{ env.VERSION }}
+            ${{ env.IMAGE_NS }}/oaf-rust-server:latest
+          labels: |
+            org.opencontainers.image.title=oaf-rust-server
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ env.VERSION }}
+
+      - name: Build and push client image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.client
+          push: true
+          tags: |
+            ${{ env.IMAGE_NS }}/oaf-rust-client:${{ env.VERSION }}
+            ${{ env.IMAGE_NS }}/oaf-rust-client:latest
+          labels: |
+            org.opencontainers.image.title=oaf-rust-client
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ env.VERSION }}

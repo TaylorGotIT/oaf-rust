@@ -25,6 +25,27 @@ Windows 上若使用 GNU 工具链（无 MSVC / MinGW binutils），仓库已内
 
 HTTPS 选项：`--insecure`（跳过证书校验，仅测试用）、`--ca <ca.pem>`（信任私有 CA；服务端需使用 CA 签发的叶子证书链）。
 
+## 发布物（Linux / OpenWrt / Docker）
+
+每次打 `v*` tag，GitHub Actions 会自动构建并发布（见 [`.github/workflows/release.yml`](.github/workflows/release.yml)）：
+
+| 产物 | 说明 |
+|---|---|
+| `oafctl_<ver>_x86_64.ipk` | OpenWrt / ImmortalWrt 安装包 |
+| `oafctl_<ver>_x86_64-linux.tar.gz` | 静态 musl 客户端（任意 Linux，无运行时依赖） |
+| `oafsrv_<ver>_x86_64-linux.tar.gz` | 静态 musl 服务端 |
+| `SHA256SUMS-<ver>.txt` | 校验和 |
+| `ghcr.io/taylorgotit/oaf-rust-server` | 服务端容器镜像（`:<ver>` + `:latest`） |
+| `ghcr.io/taylorgotit/oaf-rust-client` | 客户端容器镜像（`:<ver>` + `:latest`） |
+
+容器用法（含 compose 示例、capability 与网络要求）见 [docs/DOCKER.md](docs/DOCKER.md)。
+
+发布新版本：
+
+```bash
+git tag -a v0.4.72 -m "OAF-Rust 0.4.72" && git push origin v0.4.72
+```
+
 ## 快速开始
 
 ```bash

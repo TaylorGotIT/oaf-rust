@@ -5,3 +5,5 @@ Cargo.lock.orig
 .vscode/
 .idea/
 target/
+
+/dist

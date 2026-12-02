@@ -1,0 +1,36 @@
+# syntax=docker/dockerfile:1
+#
+# Signature server image.
+#
+#   docker build -f Dockerfile.server -t oaf-rust-server .
+#   docker run -d -p 8700:8700 -v "$PWD/data:/data" oaf-rust-server
+#
+# The data directory holds the feature database, review candidates and the
+# published bundle; mount it to keep state across container restarts.
+
+FROM rust:1-bookworm AS build
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+RUN cargo build --release -p oafsrv --features tls
+
+FROM debian:bookworm-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --home-dir /data --shell /usr/sbin/nologin oaf
+
+COPY --from=build /src/target/release/oafsrv /usr/local/bin/oafsrv
+RUN mkdir -p /data && chown 10001:10001 /data
+
+VOLUME ["/data"]
+EXPOSE 8700
+USER 10001:10001
+WORKDIR /data
+
+# Optional signing/AI configuration (see packaging/oafsrv.env.example):
+#   OAFSRV_SIGN_KEY, OAFSRV_AI_KEY, OAFSRV_AI_ENDPOINT, OAFSRV_AI_MODEL
+ENV RUST_LOG=info
+
+ENTRYPOINT ["/usr/local/bin/oafsrv"]
+CMD ["/data", "0.0.0.0:8700"]

@@ -1,0 +1,37 @@
+# Example deployment: signature server + gateway client.
+#
+#   mkdir -p client-data
+#   docker compose up -d
+#
+# The client needs a config.toml in ./client-data (see docs/DOCKER.md).
+
+services:
+  server:
+    image: ghcr.io/taylorgotit/oaf-rust-server:latest
+    container_name: oafsrv
+    restart: unless-stopped
+    ports:
+      - "8700:8700"
+    volumes:
+      - ./data:/data
+    environment:
+      # 64 hex chars; empty means manifests are published unsigned.
+      OAFSRV_SIGN_KEY: ""
+      # Optional LLM used by the console's "AI 分析" / "AI 补全图标".
+      OAFSRV_AI_KEY: ""
+      OAFSRV_AI_ENDPOINT: "https://api.deepseek.com/v1/chat/completions"
+      OAFSRV_AI_MODEL: "deepseek-chat"
+
+  client:
+    image: ghcr.io/taylorgotit/oaf-rust-client:latest
+    container_name: oafctl
+    restart: unless-stopped
+    # Raw packet capture + NFQUEUE enforcement require the host network stack.
+    network_mode: host
+    cap_add:
+      - NET_RAW
+      - NET_ADMIN
+    volumes:
+      - ./client-data:/etc/oaf
+      - ./client-data/records:/var/lib/oaf
+    command: ["-c", "/etc/oaf/config.toml", "run"]
