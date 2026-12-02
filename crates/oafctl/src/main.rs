@@ -907,6 +907,14 @@ fn cmd_mac(cli: &Cli, cmd: &MacSub) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Display an identifier that may be a MAC or an IP.
+fn user_ident(ident: &str) -> String {
+    if ident.trim().parse::<std::net::IpAddr>().is_ok() {
+        ident.trim().to_string()
+    } else {
+        normalize_mac(ident)
+    }
+}
 fn cmd_user(cli: &Cli, cmd: &UserSub) -> anyhow::Result<()> {
     match cmd {
         UserSub::List => {
@@ -917,19 +925,19 @@ fn cmd_user(cli: &Cli, cmd: &UserSub) -> anyhow::Result<()> {
             let mut cfg = load_config(cli)?;
             cfg.upsert_device(mac, name, user_id.as_deref().unwrap_or(""));
             save_config(cli, &cfg)?;
-            println!("added user {name} ({})", normalize_mac(mac));
+            println!("added user {name} ({})", user_ident(mac));
         }
         UserSub::Bind { mac, name } => {
             let mut cfg = load_config(cli)?;
             cfg.upsert_device(mac, name, "");
             save_config(cli, &cfg)?;
-            println!("bound {name} to {}", normalize_mac(mac));
+            println!("bound {name} to {}", user_ident(mac));
         }
         UserSub::Remove { mac } => {
             let mut cfg = load_config(cli)?;
             if cfg.remove_device(mac) {
                 save_config(cli, &cfg)?;
-                println!("removed user {}", normalize_mac(mac));
+                println!("removed user {}", user_ident(mac));
             } else {
                 anyhow::bail!("no user with mac {mac}");
             }
