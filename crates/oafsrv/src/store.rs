@@ -132,6 +132,18 @@ pub struct DeleteCandidatesReq {
     pub ids: Vec<String>,
 }
 
+/// A domain claimed by more than one app, resolved to a single owner.
+#[derive(Debug, Clone, Serialize)]
+pub struct Conflict {
+    pub proto: String,
+    pub port: u16,
+    pub domain: String,
+    pub kept_appid: u32,
+    pub kept_name: String,
+    /// `(appid, name)` of the apps that lost the claim.
+    pub dropped: Vec<(u32, String)>,
+}
+
 /// Outcome of [`Store::merge_library`].
 #[derive(Debug, Default, Serialize)]
 pub struct MergeReport {
@@ -140,6 +152,8 @@ pub struct MergeReport {
     pub candidates_pruned: usize,
     /// `(removed appid, kept appid)` for same-name apps folded together.
     pub appids_remapped: Vec<(u32, u32)>,
+    /// Domains that several apps claimed; only one owner was kept.
+    pub conflicts: Vec<Conflict>,
 }
 
 /// `(mtime, file length, parsed database)`
@@ -238,14 +252,37 @@ impl Store {
         }
     }
 
+    /// Ownership key of a domain signature: `(proto, port, domain)`.
+    fn claim_key(f: &oaf_core::model::Feature) -> Option<(String, u16, String)> {
+        let d = f.domain.as_deref()?.trim().to_ascii_lowercase();
+        if d.is_empty() || d == "*" {
+            return None;
+        }
+        let port = f.dest_port.map(|p| p.start).unwrap_or(0);
+        Some((f.protocol.as_str().to_string(), port, d))
+    }
+
+    /// Which app should own a shared domain: the one named after the domain
+    /// (`qq.com` → `QQ`), then the shortest name, then the lowest appid.
+    fn owner_rank(name: &str, domain: &str, appid: u32) -> (u8, usize, u32) {
+        let label = domain.split('.').next().unwrap_or("");
+        let exact = name.eq_ignore_ascii_case(label) as u8;
+        ((1 - exact), name.len(), appid)
+    }
+
     /// Rewrite a feature spec before it enters the library:
     ///
-    /// * each domain is reduced to its registrable form, so one entry covers a
-    ///   whole CDN instead of one row per edge hostname;
+    /// * each domain is reduced to its registrable form, **unless another app
+    ///   already owns that domain** — then the host is kept as-is, so signing up
+    ///   `music.qq.com` does not hijack `qq.com` from QQ;
     /// * a `:443:` domain signature is emitted for both TCP and UDP, because
     ///   HTTP/3 (QUIC) serves the same application;
     /// * duplicates are dropped.
-    fn canonical_feature(text: &str) -> Result<String> {
+    fn canonical_feature(
+        text: &str,
+        claims: &BTreeMap<(String, u16, String), u32>,
+        self_appid: u32,
+    ) -> Result<String> {
         let mut out: Vec<String> = Vec::new();
         for part in text.split(',') {
             let part = part.trim();
@@ -255,7 +292,21 @@ impl Store {
             let mut f = parse_feature_text(part).context("invalid feature spec")?;
             if let Some(d) = f.domain.clone() {
                 if !d.is_empty() && d != "*" {
-                    f.domain = Some(Self::base_domain(&d));
+                    let base = Self::base_domain(&d);
+                    let key = (
+                        f.protocol.as_str().to_string(),
+                        f.dest_port.map(|p| p.start).unwrap_or(0),
+                        base.clone(),
+                    );
+                    let owned_by_other = claims
+                        .get(&key)
+                        .map(|owner| *owner != 0 && *owner != self_appid)
+                        .unwrap_or(false);
+                    // Only collapse to the registrable domain when nobody else
+                    // already answers for it.
+                    if !owned_by_other {
+                        f.domain = Some(base);
+                    }
                 }
             }
             let main = feature_to_text(&f).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -443,16 +494,20 @@ impl Store {
         let mut before = 0usize;
         let mut after = 0usize;
         let mut remapped: Vec<(u32, u32)> = Vec::new();
+        let mut conflicts: Vec<Conflict> = Vec::new();
         for name in ["base.txt", "pending.txt"] {
             let path = self.dir.join(name);
             if !path.exists() {
                 continue;
             }
             let text = fs::read_to_string(&path)?;
-            let (rewritten, b, a, remap) = Self::merge_feature_lines(&text);
+            // Keep the previous revision: merging is destructive.
+            let _ = fs::write(self.dir.join(format!("{name}.bak")), &text);
+            let (rewritten, b, a, remap, mut found) = Self::merge_feature_lines(&text);
             before += b;
             after += a;
             remapped.extend(remap);
+            conflicts.append(&mut found);
             if rewritten != text {
                 fs::write(&path, rewritten)?;
             }
@@ -486,10 +541,11 @@ impl Store {
             features_after: after,
             candidates_pruned: pruned,
             appids_remapped: remapped,
+            conflicts,
         })
     }
 
-    fn merge_feature_lines(text: &str) -> (String, usize, usize, Vec<(u32, u32)>) {
+    fn merge_feature_lines(text: &str) -> (String, usize, usize, Vec<(u32, u32)>, Vec<Conflict>) {
         let mut head = String::new();
         let (mut before, mut after) = (0usize, 0usize);
         // One library row per approved candidate means the same app can appear
@@ -559,25 +615,89 @@ impl Store {
         remapped.sort_unstable();
         remapped.dedup();
 
-        let mut body = String::new();
-        for (i, (id, class, name, feats)) in groups.into_iter().enumerate() {
-            if drop.contains(&i) {
-                continue;
-            }
+        // Canonicalise every app's features first (with no ownership map, so the
+        // collapse is uniform), then resolve cross-app collisions.
+        let empty = BTreeMap::new();
+        let mut canonical: Vec<(String, String, String, Vec<String>)> = Vec::new();
+        for (id, class, name, feats) in groups {
             let joined = feats.join(",");
-            match Self::canonical_feature(&joined) {
-                Ok(merged) => {
-                    after += merged.split(',').count();
-                    body.push_str(&format!("app {id} {class} {name} {merged}\n"));
-                }
-                Err(_) => {
-                    // Keep unparseable entries untouched rather than dropping them.
-                    after += feats.len();
-                    body.push_str(&format!("app {id} {class} {name} {joined}\n"));
+            let merged =
+                Self::canonical_feature(&joined, &empty, id.parse().unwrap_or(0)).unwrap_or(joined);
+            canonical.push((
+                id,
+                class,
+                name,
+                merged.split(',').map(str::to_string).collect(),
+            ));
+        }
+
+        // (proto, port, domain) -> appids claiming it
+        let mut claims: BTreeMap<(String, u16, String), Vec<usize>> = BTreeMap::new();
+        for (i, (_, _, _, feats)) in canonical.iter().enumerate() {
+            for t in feats {
+                if let Ok(f) = parse_feature_text(t) {
+                    if let Some(k) = Self::claim_key(&f) {
+                        let e = claims.entry(k).or_default();
+                        if !e.contains(&i) {
+                            e.push(i);
+                        }
+                    }
                 }
             }
         }
-        (format!("{head}{body}"), before, after, remapped)
+
+        // One owner per domain: drop the signature from every other app so a
+        // shared registrable domain cannot be attributed to the wrong app.
+        let mut conflicts: Vec<Conflict> = Vec::new();
+        let mut drop_feature: Vec<(usize, String)> = Vec::new();
+        for (key, owners) in &claims {
+            if owners.len() < 2 {
+                continue;
+            }
+            let mut ranked: Vec<(usize, (u8, usize, u32))> = owners
+                .iter()
+                .map(|&i| {
+                    let (id, _, name, _) = &canonical[i];
+                    let appid = id.parse().unwrap_or(u32::MAX);
+                    (i, Self::owner_rank(name, &key.2, appid))
+                })
+                .collect();
+            ranked.sort_by_key(|(_, r)| *r);
+            let keep = ranked[0].0;
+            for &(i, _) in &ranked[1..] {
+                for t in &canonical[i].3 {
+                    if let Ok(f) = parse_feature_text(t) {
+                        if Self::claim_key(&f).as_ref() == Some(key) {
+                            drop_feature.push((i, t.clone()));
+                        }
+                    }
+                }
+            }
+            conflicts.push(Conflict {
+                proto: key.0.clone(),
+                port: key.1,
+                domain: key.2.clone(),
+                kept_appid: canonical[keep].0.parse().unwrap_or(0),
+                kept_name: canonical[keep].2.clone(),
+                dropped: ranked[1..]
+                    .iter()
+                    .map(|&(i, _)| (canonical[i].0.parse().unwrap_or(0), canonical[i].2.clone()))
+                    .collect(),
+            });
+        }
+        for (i, feat) in &drop_feature {
+            canonical[*i].3.retain(|t| t != feat);
+        }
+
+        let mut body = String::new();
+        for (id, class, name, feats) in canonical {
+            if feats.is_empty() {
+                continue;
+            }
+            after += feats.len();
+            body.push_str(&format!("app {id} {class} {name} {}\n", feats.join(",")));
+        }
+        (format!("{head}{body}"), before, after, remapped, conflicts)
     }
 
     /// Append a report and merge its flows into the candidate set.
@@ -660,6 +780,46 @@ impl Store {
         900_000 + (u32::from_be_bytes([h[0], h[1], h[2], h[3]]) % 100_000)
     }
 
+    /// `(proto, port, registrable domain) -> owning appid` for the current library.
+    fn library_claims(&self) -> BTreeMap<(String, u16, String), u32> {
+        let mut claims = BTreeMap::new();
+        for file in ["base.txt", "pending.txt"] {
+            let text = fs::read_to_string(self.dir.join(file)).unwrap_or_default();
+            for line in text.lines() {
+                let t = line.trim();
+                let Some(rest) = t.strip_prefix("app ") else {
+                    continue;
+                };
+                let mut it = rest.splitn(4, char::is_whitespace);
+                let Some(appid) = it.next().and_then(|s| s.parse::<u32>().ok()) else {
+                    continue;
+                };
+                let _ = it.next();
+                let _ = it.next();
+                let Some(feats) = it.next() else { continue };
+                for f in feats.split(',') {
+                    let Ok(feat) = parse_feature_text(f.trim()) else {
+                        continue;
+                    };
+                    let Some(d) = feat.domain.as_deref() else {
+                        continue;
+                    };
+                    let d = d.trim().to_ascii_lowercase();
+                    if d.is_empty() || d == "*" {
+                        continue;
+                    }
+                    let key = (
+                        feat.protocol.as_str().to_string(),
+                        feat.dest_port.map(|p| p.start).unwrap_or(0),
+                        Self::base_domain(&d),
+                    );
+                    claims.entry(key).or_insert(appid);
+                }
+            }
+        }
+        claims
+    }
+
     /// Approve a candidate, appending one signature line to `pending.txt`
     /// and removing the candidate from the review queue.
     pub fn approve(&self, req: &ApproveReq) -> Result<()> {
@@ -674,13 +834,16 @@ impl Store {
             bail!("app name must not be empty");
         }
         parse_feature_text(&req.feature).context("invalid feature spec")?;
-        let feature = Self::canonical_feature(&req.feature)?;
         // appid 0 means "assign automatically from the app name".
         let appid = if req.appid == 0 {
             Self::auto_appid(&name)
         } else {
             req.appid
         };
+        // Do not let a new signature collapse onto a domain another app owns
+        // (`music.qq.com` must stay specific when `qq.com` belongs to QQ).
+        let claims = self.library_claims();
+        let feature = Self::canonical_feature(&req.feature, &claims, appid)?;
         let line = format!("app {} {} {} {}\n", appid, req.class_id, name, feature);
         // Never append the same signature twice (e.g. re-approving a flow).
         let existing = fs::read_to_string(self.dir.join("pending.txt")).unwrap_or_default();
@@ -1030,6 +1193,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shared_domain_keeps_a_single_owner() {
+        // Both apps claim qq.com; QQ is named after the domain, so it wins and
+        // the other app must not keep the same signature.
+        let text = "version 1\napp 942377 0 QQ tcp:443:qq.com:*:*\napp 985425 0 Tencent_QQ_Browser tcp:443:qq.com:*:*\n";
+        let (out, _, _, _, conflicts) = Store::merge_feature_lines(text);
+        // One conflict per transport (443 signatures get a tcp+udp twin).
+        assert_eq!(conflicts.len(), 2);
+        for c in &conflicts {
+            assert_eq!(c.domain, "qq.com");
+            assert_eq!(c.kept_appid, 942377);
+            assert!(c.dropped.iter().any(|(id, _)| *id == 985425));
+        }
+        assert!(out.contains("app 942377 0 QQ"));
+        assert!(!out.contains("985425"));
+    }
+
+    #[test]
+    fn approving_does_not_collapse_onto_an_owned_domain() {
+        // qq.com is owned by appid 942377, so a new signature keeps its host.
+        let mut claims = BTreeMap::new();
+        claims.insert(("tcp".to_string(), 443u16, "qq.com".to_string()), 942377u32);
+        let out = Store::canonical_feature("tcp:443:music.qq.com:*:*", &claims, 1234).unwrap();
+        assert!(out.contains("music.qq.com"));
+        assert!(!out.contains("tcp:443:qq.com"));
+
+        // Without an owner it still collapses (CDN case).
+        let out = Store::canonical_feature(
+            "tcp:443:rr1---sn-a.googlevideo.com:*:*",
+            &BTreeMap::new(),
+            1234,
+        )
+        .unwrap();
+        assert!(out.contains("googlevideo.com"));
+    }
+
+    #[test]
     fn base_domain_collapses_cdn_hosts() {
         assert_eq!(
             Store::base_domain("rr4---sn-i3b7knsd.googlevideo.com"),
@@ -1047,29 +1246,36 @@ mod tests {
 
     #[test]
     fn canonical_feature_merges_domain_and_adds_both_transports() {
-        let out = Store::canonical_feature("tcp:443:rr1---sn-x.googlevideo.com:*:*").unwrap();
+        let out = Store::canonical_feature(
+            "tcp:443:rr1---sn-x.googlevideo.com:*:*",
+            &BTreeMap::new(),
+            1,
+        )
+        .unwrap();
         assert_eq!(
             out,
             "tcp:443:googlevideo.com:*:*,udp:443:googlevideo.com:*:*"
         );
 
         // A UDP signature also grows its TCP twin.
-        let out = Store::canonical_feature("udp:443:www.youtube.com:*:*").unwrap();
+        let out =
+            Store::canonical_feature("udp:443:www.youtube.com:*:*", &BTreeMap::new(), 1).unwrap();
         assert_eq!(out, "udp:443:youtube.com:*:*,tcp:443:youtube.com:*:*");
 
         // Non-443 ports keep a single transport.
-        let out = Store::canonical_feature("tcp:80:www.baidu.com:*:*").unwrap();
+        let out =
+            Store::canonical_feature("tcp:80:www.baidu.com:*:*", &BTreeMap::new(), 1).unwrap();
         assert_eq!(out, "tcp:80:baidu.com:*:*");
 
         // Port-only signatures are not duplicated across transports.
-        let out = Store::canonical_feature("tcp:443:*:*:*").unwrap();
+        let out = Store::canonical_feature("tcp:443:*:*:*", &BTreeMap::new(), 1).unwrap();
         assert_eq!(out, "tcp:443:*:*:*");
     }
 
     #[test]
     fn merging_lines_reduces_feature_count() {
         let text = "version 9\napp 900001 0 YouTube tcp:443:www.youtube.com:*:*\napp 900001 0 YouTube udp:443:rr1---sn-a.googlevideo.com:*:*\napp 900001 0 YouTube tcp:443:rr2---sn-b.googlevideo.com:*:*\n";
-        let (out, before, after, remapped) = Store::merge_feature_lines(text);
+        let (out, before, after, remapped, _conflicts) = Store::merge_feature_lines(text);
         assert_eq!(before, 3);
         // youtube.com (tcp+udp) + googlevideo.com (tcp+udp)
         assert_eq!(after, 4);
@@ -1084,7 +1290,7 @@ mod tests {
     #[test]
     fn merging_folds_same_name_into_lowest_appid() {
         let text = "version 1\napp 3101 3 YouTube tcp:*:youtube.com:*:*\napp 929087 0 YouTube udp:443:googlevideo.com:*:*\napp 5100 0 Other tcp:80:other.com:*:*\n";
-        let (out, _, _, remapped) = Store::merge_feature_lines(text);
+        let (out, _, _, remapped, _conflicts) = Store::merge_feature_lines(text);
         assert_eq!(remapped, vec![(929087, 3101)]);
         assert_eq!(out.lines().filter(|l| l.starts_with("app ")).count(), 2);
         assert!(out.contains("app 3101 3 YouTube"));

@@ -114,6 +114,7 @@ fn merge_features(store: &Store) -> http::Response {
                 "features_after": r.features_after,
                 "candidates_pruned": r.candidates_pruned,
                 "appids_remapped": r.appids_remapped,
+                "conflicts": r.conflicts,
                 "apps": published,
             }))
         }

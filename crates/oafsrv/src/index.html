@@ -511,7 +511,8 @@ async function mergeFeatures() {
     if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
     msg.textContent =
       `✓ 合并完成：特征 ${d.features_before} → ${d.features_after} 条` +
-      (d.candidates_pruned ? `，清理已被覆盖的候选 ${d.candidates_pruned} 条` : '') +
+      (d.candidates_pruned ? `，清理候选 ${d.candidates_pruned} 条` : '') +
+      (d.conflicts && d.conflicts.length ? `，解决域名冲突 ${d.conflicts.length} 组` : '') +
       (d.apps != null ? `，已发布 ${d.apps} 个应用` : '');
     await loadApps();
   } catch (e) {
