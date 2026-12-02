@@ -208,40 +208,49 @@ impl RecordStore {
         Ok(out)
     }
 
-    fn index_path(&self) -> PathBuf {
+    pub fn index_path(&self) -> PathBuf {
         self.dir.join("stats_index.json")
     }
 
     /// Rebuild the per-bucket traffic index from the flow records.
     ///
-    /// Layout: `{"<bucket_start>": {"<app>": [appid, flows, bytes, blocked]}}`
-    /// with buckets `interval` seconds wide.
+    /// This is a full scan; the daemon keeps a [`StatsIndex`] in memory instead
+    /// and only calls this once at start-up (or when the index file is missing).
     pub fn rebuild_index(&self, interval: u64) -> Result<()> {
         if interval == 0 {
             return Ok(());
         }
         let records = self.read_all()?;
-        let mut buckets: BTreeMap<u64, BTreeMap<String, [u64; 4]>> = BTreeMap::new();
+        let mut idx = StatsIndex::default();
         for r in &records {
-            let b = r.timestamp / interval * interval;
-            let e = buckets
-                .entry(b)
-                .or_default()
-                .entry(r.app_name.clone())
-                .or_insert([r.appid as u64, 0, 0, 0]);
-            e[1] += 1;
-            e[2] += r.bytes;
-            if r.blocked {
-                e[3] += 1;
-            }
+            idx.add(r, interval);
         }
-        fs::create_dir_all(&self.dir)?;
-        let body = serde_json::to_string(&buckets).map_err(|e| OafError::Config(e.to_string()))?;
-        fs::write(self.index_path(), body)?;
-        Ok(())
+        idx.saved_at = FlowRecord::now_timestamp();
+        idx.save(&self.index_path())
     }
 
-    /// Per-app totals for `[since, until]` computed from the index.
+    /// Timestamp of the oldest record still on disk (0 when there is none).
+    ///
+    /// Used to prune index buckets whose records have already been rotated away.
+    pub fn oldest_timestamp(&self) -> u64 {
+        let mut files = self.rotated_files();
+        files.push(self.records_file());
+        for path in files {
+            let Ok(f) = fs::File::open(&path) else {
+                continue;
+            };
+            let mut line = String::new();
+            if std::io::BufReader::new(f).read_line(&mut line).is_err() {
+                continue;
+            }
+            if let Ok(r) = serde_json::from_str::<FlowRecord>(line.trim()) {
+                return r.timestamp;
+            }
+        }
+        0
+    }
+
+    /// Per-app totals for `[since, until]` computed from the index file.
     ///
     /// Returns `None` when the index is missing, empty or stale, so callers can
     /// fall back to scanning the records.
@@ -253,29 +262,136 @@ impl RecordStore {
             Ok(t) => t,
             Err(_) => return Ok(None),
         };
-        let buckets: BTreeMap<u64, BTreeMap<String, [u64; 4]>> = match serde_json::from_str(&text) {
-            Ok(b) => b,
-            Err(_) => return Ok(None),
-        };
-        let Some(last) = buckets.keys().next_back().copied() else {
-            return Ok(None);
-        };
-        // Stale index: the newest bucket is more than two intervals behind the
-        // requested end (or the present).
+        let idx = StatsIndex::from_json(&text);
+        Ok(idx.stats(since, until, interval))
+    }
+
+    pub fn clear(&self) -> Result<()> {
+        for p in self.rotated_files() {
+            let _ = fs::remove_file(p);
+        }
+        let path = self.records_file();
+        if path.exists() {
+            fs::remove_file(path)?;
+        }
+        let _ = fs::remove_file(self.index_path());
+        Ok(())
+    }
+
+    /// Compute aggregate statistics over all records.
+    pub fn stats(&self) -> Result<Stats> {
+        let records = self.read_all()?;
+        Ok(compute_stats(&records))
+    }
+}
+
+/// In-memory per-bucket traffic index.
+///
+/// On disk: `{"saved_at": <ts>, "buckets": {"<bucket>": {"<app>": [appid, flows, bytes, blocked]}}}`.
+/// The older plain-map form (no `saved_at`) is still accepted.
+///
+/// The daemon updates this incrementally per flushed flow and rewrites the file
+/// every few minutes, so a flush never has to re-read the whole record log.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct StatsIndex {
+    #[serde(default)]
+    pub saved_at: u64,
+    #[serde(default)]
+    pub buckets: BTreeMap<u64, BTreeMap<String, [u64; 4]>>,
+}
+
+impl StatsIndex {
+    /// Parse either the current or the legacy on-disk layout.
+    pub fn from_json(text: &str) -> Self {
+        if let Ok(idx) = serde_json::from_str::<StatsIndex>(text) {
+            // Serde ignores unknown fields, so a legacy plain map also parses
+            // into an empty `StatsIndex`; fall through to the map form then.
+            if !idx.buckets.is_empty() {
+                return idx;
+            }
+        }
+        match serde_json::from_str::<BTreeMap<u64, BTreeMap<String, [u64; 4]>>>(text) {
+            Ok(buckets) => StatsIndex {
+                saved_at: 0,
+                buckets,
+            },
+            Err(_) => StatsIndex::default(),
+        }
+    }
+
+    pub fn load(path: &std::path::Path) -> Self {
+        fs::read_to_string(path)
+            .map(|t| Self::from_json(&t))
+            .unwrap_or_default()
+    }
+
+    /// Fold one record into its bucket.
+    pub fn add(&mut self, rec: &FlowRecord, interval: u64) {
+        if interval == 0 {
+            return;
+        }
+        let b = rec.timestamp / interval * interval;
+        let e = self
+            .buckets
+            .entry(b)
+            .or_default()
+            .entry(rec.app_name.clone())
+            .or_insert([rec.appid as u64, 0, 0, 0]);
+        e[1] += 1;
+        e[2] += rec.bytes;
+        if rec.blocked {
+            e[3] += 1;
+        }
+    }
+
+    /// Drop buckets that lie entirely before `oldest` (records rotated away).
+    pub fn prune(&mut self, oldest: u64, interval: u64) {
+        if oldest == 0 || interval == 0 {
+            return;
+        }
+        self.buckets
+            .retain(|b, _| b.saturating_add(interval) >= oldest);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.buckets.is_empty()
+    }
+
+    /// Write the index atomically (tmp file + rename).
+    pub fn save(&self, path: &std::path::Path) -> Result<()> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let body = serde_json::to_string(self).map_err(|e| OafError::Config(e.to_string()))?;
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, body)?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    /// Per-app totals for `[since, until]` (None when empty or stale).
+    pub fn stats(&self, since: u64, until: u64, interval: u64) -> Option<Stats> {
+        if interval == 0 || self.buckets.is_empty() {
+            return None;
+        }
         let end = if until > 0 {
             until
         } else {
             FlowRecord::now_timestamp()
         };
-        if last.saturating_add(interval * 2) < end {
-            return Ok(None);
+        // Freshness: prefer the recorded save time, fall back to the newest bucket.
+        let fresh_until = if self.saved_at > 0 {
+            self.saved_at
+        } else {
+            self.buckets.keys().next_back().copied().unwrap_or(0)
+        };
+        if fresh_until.saturating_add(interval * 2) < end {
+            return None;
         }
 
         let mut per_app: BTreeMap<(u32, String), (usize, u64, usize)> = BTreeMap::new();
-        let mut total_flows = 0usize;
-        let mut total_bytes = 0u64;
-        let mut blocked_flows = 0usize;
-        for (b, apps) in &buckets {
+        let (mut total_flows, mut total_bytes, mut blocked_flows) = (0usize, 0u64, 0usize);
+        for (b, apps) in &self.buckets {
             if *b < since || (until > 0 && *b > until) {
                 continue;
             }
@@ -303,31 +419,13 @@ impl RecordStore {
             })
             .collect();
         by_app.sort_by_key(|a| std::cmp::Reverse(a.bytes));
-        Ok(Some(Stats {
+        Some(Stats {
             total_flows,
             total_bytes,
             blocked_flows,
             by_app,
             by_mac: Vec::new(),
-        }))
-    }
-
-    pub fn clear(&self) -> Result<()> {
-        for p in self.rotated_files() {
-            let _ = fs::remove_file(p);
-        }
-        let path = self.records_file();
-        if path.exists() {
-            fs::remove_file(path)?;
-        }
-        let _ = fs::remove_file(self.index_path());
-        Ok(())
-    }
-
-    /// Compute aggregate statistics over all records.
-    pub fn stats(&self) -> Result<Stats> {
-        let records = self.read_all()?;
-        Ok(compute_stats(&records))
+        })
     }
 }
 
@@ -381,6 +479,53 @@ pub fn compute_stats(records: &[FlowRecord]) -> Stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stats_index_updates_incrementally() {
+        let mut idx = StatsIndex::default();
+        let mut r = rec(7, "Chat", "aa:bb", 100, false);
+        r.timestamp = 1_000;
+        idx.add(&r, 600);
+        r.timestamp = 1_100; // same bucket
+        idx.add(&r, 600);
+        r.timestamp = 1_700; // next bucket
+        r.bytes = 50;
+        idx.add(&r, 600);
+
+        assert_eq!(idx.buckets.len(), 2);
+        assert_eq!(idx.buckets[&600]["Chat"], [7, 2, 200, 0]);
+        assert_eq!(idx.buckets[&1200]["Chat"], [7, 1, 50, 0]);
+
+        // Fresh enough to answer.
+        idx.saved_at = 1_750;
+        let s = idx.stats(0, 1_750, 600).expect("fresh");
+        assert_eq!(s.total_flows, 3);
+        assert_eq!(s.total_bytes, 250);
+
+        // A window that excludes the first bucket only sees the second.
+        let s = idx.stats(1_200, 1_750, 600).expect("fresh");
+        assert_eq!(s.total_flows, 1);
+    }
+
+    #[test]
+    fn stats_index_prunes_and_reads_legacy_layout() {
+        let mut idx = StatsIndex::default();
+        let mut r = rec(1, "Old", "aa", 10, false);
+        r.timestamp = 600;
+        idx.add(&r, 600);
+        r.app_name = "New".into();
+        r.timestamp = 3_600;
+        idx.add(&r, 600);
+        idx.prune(3_000, 600);
+        assert_eq!(idx.buckets.len(), 1);
+        assert!(idx.buckets.contains_key(&3_600));
+
+        // Legacy files stored the bucket map at the top level.
+        let legacy = r#"{"600":{"Old":[1,1,10,0]}}"#;
+        let parsed = StatsIndex::from_json(legacy);
+        assert_eq!(parsed.saved_at, 0);
+        assert_eq!(parsed.buckets[&600]["Old"], [1, 1, 10, 0]);
+    }
 
     fn rec(appid: u32, name: &str, mac: &str, bytes: u64, blocked: bool) -> FlowRecord {
         FlowRecord {

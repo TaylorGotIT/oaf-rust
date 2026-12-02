@@ -17,7 +17,7 @@ use oaf_core::config::Config;
 use oaf_core::feature::db::FeatureDb;
 use oaf_core::matcher::MatchContext;
 use oaf_core::packet::{parse_raw_ip, ParsedPacket};
-use oaf_core::record::{FlowRecord, RecordStore};
+use oaf_core::record::{FlowRecord, RecordStore, StatsIndex};
 use oaf_core::rule::{app_verdict, Verdict};
 
 const NETLINK_NETFILTER: i32 = 12;
@@ -288,6 +288,9 @@ struct Agg {
 
 type FlowKey = (String, String, u16, u16, String, u32);
 
+/// How often the in-memory traffic index is written back to disk.
+const INDEX_SAVE_SECS: u64 = 300;
+
 /// Run the NFQUEUE engine forever: verdict each packet and record flows.
 pub fn run(cfg: &Config, db: &FeatureDb, queue: u16) -> Result<()> {
     if queue == 0 {
@@ -306,6 +309,16 @@ pub fn run(cfg: &Config, db: &FeatureDb, queue: u16) -> Result<()> {
         db.app_count(),
         cfg.appfilter.enable
     );
+
+    // Traffic index kept in memory and persisted periodically (see live.rs).
+    let index_interval = store.index_interval();
+    let index_path = store.index_path();
+    let mut index = StatsIndex::load(&index_path);
+    if index.is_empty() {
+        let _ = store.rebuild_index(index_interval);
+        index = StatsIndex::load(&index_path);
+    }
+    let mut last_index_save = now_secs();
 
     let mut flows: BTreeMap<FlowKey, Agg> = BTreeMap::new();
     let mut last_flush = now_secs();
@@ -447,12 +460,20 @@ pub fn run(cfg: &Config, db: &FeatureDb, queue: u16) -> Result<()> {
 
         let now = now_secs();
         if now >= last_flush + 10 {
-            flush(&store, &mut flows, now);
+            flush(&store, &mut flows, now, &mut index, index_interval);
             last_flush = now;
             streams.expire(now);
             if dropped > 0 {
                 eprintln!("oafd: nfqueue dropped {dropped} packets so far");
             }
+        }
+        if now >= last_index_save + INDEX_SAVE_SECS {
+            index.prune(store.oldest_timestamp(), index_interval);
+            index.saved_at = now;
+            if let Err(e) = index.save(&index_path) {
+                eprintln!("oafd: index save failed: {e}");
+            }
+            last_index_save = now;
         }
         if now >= last_push + report_interval {
             let (seen, local, infra, no_host, queued) = unknown.counters();
@@ -472,7 +493,13 @@ pub fn run(cfg: &Config, db: &FeatureDb, queue: u16) -> Result<()> {
     }
 }
 
-fn flush(store: &RecordStore, flows: &mut BTreeMap<FlowKey, Agg>, now: u64) {
+fn flush(
+    store: &RecordStore,
+    flows: &mut BTreeMap<FlowKey, Agg>,
+    now: u64,
+    index: &mut StatsIndex,
+    index_interval: u64,
+) {
     for ((src_ip, dst_ip, src_port, dst_port, proto, _appid), agg) in flows.iter() {
         let rec = FlowRecord {
             timestamp: now,
@@ -490,10 +517,9 @@ fn flush(store: &RecordStore, flows: &mut BTreeMap<FlowKey, Agg>, now: u64) {
         if let Err(e) = store.append(&rec) {
             eprintln!("oafd: record write failed: {e}");
         }
+        index.add(&rec, index_interval);
     }
     flows.clear();
-    // Refresh the per-bucket traffic index so queries stay O(index).
-    let _ = store.rebuild_index(store.index_interval());
 }
 
 fn now_secs() -> u64 {
