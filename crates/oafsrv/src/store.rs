@@ -132,10 +132,26 @@ pub struct DeleteCandidatesReq {
     pub ids: Vec<String>,
 }
 
+/// Outcome of [`Store::merge_library`].
+#[derive(Debug, Default, Serialize)]
+pub struct MergeReport {
+    pub features_before: usize,
+    pub features_after: usize,
+    pub candidates_pruned: usize,
+    /// `(removed appid, kept appid)` for same-name apps folded together.
+    pub appids_remapped: Vec<(u32, u32)>,
+}
+
+/// `(mtime, file length, parsed database)`
+type BaseCache = (std::time::SystemTime, u64, FeatureDb);
+
 pub struct Store {
     dir: PathBuf,
     sign_key: Option<[u8; 32]>,
     ai: Option<AiConfig>,
+    /// Parsed `base.txt` cache: re-parsed only when the file changes, so
+    /// `/v1/apps` and every publish do not reparse the library.
+    base_cache: std::sync::Mutex<Option<BaseCache>>,
 }
 
 impl Store {
@@ -144,6 +160,7 @@ impl Store {
             dir: dir.into(),
             sign_key,
             ai,
+            base_cache: std::sync::Mutex::new(None),
         }
     }
 
@@ -419,25 +436,29 @@ impl Store {
     }
 
     /// Rewrite `base.txt` and `pending.txt`, merging CDN hostnames into their
-    /// registrable domain and adding the missing transport for `:443:` entries.
-    /// Candidates that the merged library already covers are dropped.
-    /// Returns `(features_before, features_after, candidates_pruned)`.
-    pub fn merge_library(&self) -> Result<(usize, usize, usize)> {
+    /// registrable domain, adding the missing transport for `:443:` entries and
+    /// folding same-name apps into one appid.
+    /// Returns `(features_before, features_after, candidates_pruned, remapped)`.
+    pub fn merge_library(&self) -> Result<MergeReport> {
         let mut before = 0usize;
         let mut after = 0usize;
+        let mut remapped: Vec<(u32, u32)> = Vec::new();
         for name in ["base.txt", "pending.txt"] {
             let path = self.dir.join(name);
             if !path.exists() {
                 continue;
             }
             let text = fs::read_to_string(&path)?;
-            let (rewritten, b, a) = Self::merge_feature_lines(&text);
+            let (rewritten, b, a, remap) = Self::merge_feature_lines(&text);
             before += b;
             after += a;
+            remapped.extend(remap);
             if rewritten != text {
                 fs::write(&path, rewritten)?;
             }
         }
+        remapped.sort_unstable();
+        remapped.dedup();
 
         // The library now answers for whole domains, so candidates that used to
         // be distinct edge hostnames are already covered and no longer need a
@@ -460,10 +481,15 @@ impl Store {
         if pruned > 0 {
             self.save_candidates(&map)?;
         }
-        Ok((before, after, pruned))
+        Ok(MergeReport {
+            features_before: before,
+            features_after: after,
+            candidates_pruned: pruned,
+            appids_remapped: remapped,
+        })
     }
 
-    fn merge_feature_lines(text: &str) -> (String, usize, usize) {
+    fn merge_feature_lines(text: &str) -> (String, usize, usize, Vec<(u32, u32)>) {
         let mut head = String::new();
         let (mut before, mut after) = (0usize, 0usize);
         // One library row per approved candidate means the same app can appear
@@ -498,8 +524,46 @@ impl Store {
             }
         }
 
+        // The same application name may exist under several appids (legacy id
+        // plus a freshly generated one). Keep the lowest appid and fold the rest
+        // into it, reporting each remap so rules can be updated.
+        let mut remapped: Vec<(u32, u32)> = Vec::new();
+        let mut by_name: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (i, g) in groups.iter().enumerate() {
+            by_name.entry(g.2.to_ascii_lowercase()).or_default().push(i);
+        }
+        let mut drop: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+        for (_, members) in by_name {
+            if members.len() < 2 {
+                continue;
+            }
+            // members are in first-seen order; pick the smallest appid to keep.
+            let target = *members
+                .iter()
+                .min_by_key(|&&i| groups[i].0.parse::<u32>().unwrap_or(u32::MAX))
+                .unwrap();
+            for &i in &members {
+                if i == target {
+                    continue;
+                }
+                let moved = groups[i].3.clone();
+                groups[target].3.extend(moved);
+                let from = groups[i].0.parse::<u32>().unwrap_or(0);
+                let to = groups[target].0.parse::<u32>().unwrap_or(0);
+                if from != to {
+                    remapped.push((from, to));
+                }
+                drop.insert(i);
+            }
+        }
+        remapped.sort_unstable();
+        remapped.dedup();
+
         let mut body = String::new();
-        for (id, class, name, feats) in groups {
+        for (i, (id, class, name, feats)) in groups.into_iter().enumerate() {
+            if drop.contains(&i) {
+                continue;
+            }
             let joined = feats.join(",");
             match Self::canonical_feature(&joined) {
                 Ok(merged) => {
@@ -513,7 +577,7 @@ impl Store {
                 }
             }
         }
-        (format!("{head}{body}"), before, after)
+        (format!("{head}{body}"), before, after, remapped)
     }
 
     /// Append a report and merge its flows into the candidate set.
@@ -772,14 +836,34 @@ impl Store {
     }
 
     fn load_base_db(&self) -> Result<FeatureDb> {
-        let text = fs::read_to_string(self.dir.join("base.txt")).unwrap_or_default();
-        if text.trim().is_empty() {
-            return Ok(FeatureDb {
+        let path = self.dir.join("base.txt");
+        let meta = fs::metadata(&path).ok();
+        let stamp = meta.as_ref().and_then(|m| m.modified().ok());
+        let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        if let (Some(stamp), Ok(cache)) = (stamp, self.base_cache.lock()) {
+            if let Some((c_stamp, c_len, db)) = cache.as_ref() {
+                if *c_stamp == stamp && *c_len == len {
+                    return Ok(db.clone());
+                }
+            }
+        }
+
+        let text = fs::read_to_string(&path).unwrap_or_default();
+        let db = if text.trim().is_empty() {
+            FeatureDb {
                 version: "1".into(),
                 ..Default::default()
-            });
+            }
+        } else {
+            FeatureDb::parse(&text).map_err(|e| anyhow::anyhow!("{e}"))?
+        };
+
+        if let Some(stamp) = stamp {
+            if let Ok(mut cache) = self.base_cache.lock() {
+                *cache = Some((stamp, len, db.clone()));
+            }
         }
-        FeatureDb::parse(&text).map_err(|e| anyhow::anyhow!("{e}"))
+        Ok(db)
     }
 
     fn save_base_db(&self, db: &FeatureDb) -> Result<()> {
@@ -985,14 +1069,27 @@ mod tests {
     #[test]
     fn merging_lines_reduces_feature_count() {
         let text = "version 9\napp 900001 0 YouTube tcp:443:www.youtube.com:*:*\napp 900001 0 YouTube udp:443:rr1---sn-a.googlevideo.com:*:*\napp 900001 0 YouTube tcp:443:rr2---sn-b.googlevideo.com:*:*\n";
-        let (out, before, after) = Store::merge_feature_lines(text);
+        let (out, before, after, remapped) = Store::merge_feature_lines(text);
         assert_eq!(before, 3);
         // youtube.com (tcp+udp) + googlevideo.com (tcp+udp)
         assert_eq!(after, 4);
+        assert!(remapped.is_empty());
         assert!(
             out.contains("app 900001 0 YouTube tcp:443:youtube.com:*:*,udp:443:youtube.com:*:*")
         );
         assert!(out.contains("googlevideo.com"));
         assert!(!out.contains("rr1---sn-a"));
+    }
+
+    #[test]
+    fn merging_folds_same_name_into_lowest_appid() {
+        let text = "version 1\napp 3101 3 YouTube tcp:*:youtube.com:*:*\napp 929087 0 YouTube udp:443:googlevideo.com:*:*\napp 5100 0 Other tcp:80:other.com:*:*\n";
+        let (out, _, _, remapped) = Store::merge_feature_lines(text);
+        assert_eq!(remapped, vec![(929087, 3101)]);
+        assert_eq!(out.lines().filter(|l| l.starts_with("app ")).count(), 2);
+        assert!(out.contains("app 3101 3 YouTube"));
+        assert!(!out.contains("app 929087 "));
+        // The folded feature survived.
+        assert!(out.contains("googlevideo.com"));
     }
 }

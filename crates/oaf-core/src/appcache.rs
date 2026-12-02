@@ -4,20 +4,31 @@
 //! Once a flow is identified, the result is remembered for **both directions**
 //! so the return traffic — which carries no SNI/Host — inherits the same app.
 //! This removes the bulk of "unknown" flows on the server-to-client direction.
+//!
+//! Keys are hashed to `u64` instead of storing the addresses: the lookup runs on
+//! the packet path and must not allocate.
 
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 
-/// `(src, src_port, dst, dst_port)`
-type FlowKey = (String, u16, String, u16);
 /// `(appid, app name, expiry)`
 type Binding = (u32, String, u64);
 
 /// Maps a 5-tuple to the app identified for that flow.
 #[derive(Debug)]
 pub struct AppCache {
-    map: HashMap<FlowKey, Binding>,
+    map: HashMap<u64, Binding>,
     ttl: u64,
     max: usize,
+}
+
+fn flow_key(src: &str, sport: u16, dst: &str, dport: u16) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    src.hash(&mut h);
+    sport.hash(&mut h);
+    dst.hash(&mut h);
+    dport.hash(&mut h);
+    h.finish()
 }
 
 impl AppCache {
@@ -49,12 +60,9 @@ impl AppCache {
     ) {
         let expiry = now.saturating_add(self.ttl);
         let entry = (appid, name.to_string(), expiry);
-        self.map.insert(
-            (src.to_string(), sport, dst.to_string(), dport),
-            entry.clone(),
-        );
         self.map
-            .insert((dst.to_string(), dport, src.to_string(), sport), entry);
+            .insert(flow_key(src, sport, dst, dport), entry.clone());
+        self.map.insert(flow_key(dst, dport, src, sport), entry);
         if self.map.len() > self.max {
             self.expire(now);
         }
@@ -69,9 +77,7 @@ impl AppCache {
         dport: u16,
         now: u64,
     ) -> Option<(u32, String)> {
-        let (appid, name, expiry) =
-            self.map
-                .get(&(src.to_string(), sport, dst.to_string(), dport))?;
+        let (appid, name, expiry) = self.map.get(&flow_key(src, sport, dst, dport))?;
         if *expiry <= now {
             return None;
         }
@@ -118,5 +124,13 @@ mod tests {
         );
         // expired
         assert_eq!(c.lookup("10.0.0.1", 50000, "1.2.3.4", 443, 1000), None);
+    }
+
+    #[test]
+    fn different_flows_do_not_collide() {
+        let mut c = AppCache::new();
+        c.remember("10.0.0.1", 50000, "1.2.3.4", 443, 7, "Web", 100);
+        assert_eq!(c.lookup("10.0.0.1", 50001, "1.2.3.4", 443, 100), None);
+        assert_eq!(c.lookup("10.0.0.1", 50000, "1.2.3.5", 443, 100), None);
     }
 }

@@ -301,22 +301,9 @@ pub struct StatsIndex {
 }
 
 impl StatsIndex {
-    /// Parse either the current or the legacy on-disk layout.
+    /// Parse the on-disk layout.
     pub fn from_json(text: &str) -> Self {
-        if let Ok(idx) = serde_json::from_str::<StatsIndex>(text) {
-            // Serde ignores unknown fields, so a legacy plain map also parses
-            // into an empty `StatsIndex`; fall through to the map form then.
-            if !idx.buckets.is_empty() {
-                return idx;
-            }
-        }
-        match serde_json::from_str::<BTreeMap<u64, BTreeMap<String, [u64; 4]>>>(text) {
-            Ok(buckets) => StatsIndex {
-                saved_at: 0,
-                buckets,
-            },
-            Err(_) => StatsIndex::default(),
-        }
+        serde_json::from_str(text).unwrap_or_default()
     }
 
     pub fn load(path: &std::path::Path) -> Self {
@@ -508,7 +495,7 @@ mod tests {
     }
 
     #[test]
-    fn stats_index_prunes_and_reads_legacy_layout() {
+    fn stats_index_prunes_old_buckets() {
         let mut idx = StatsIndex::default();
         let mut r = rec(1, "Old", "aa", 10, false);
         r.timestamp = 600;
@@ -519,12 +506,6 @@ mod tests {
         idx.prune(3_000, 600);
         assert_eq!(idx.buckets.len(), 1);
         assert!(idx.buckets.contains_key(&3_600));
-
-        // Legacy files stored the bucket map at the top level.
-        let legacy = r#"{"600":{"Old":[1,1,10,0]}}"#;
-        let parsed = StatsIndex::from_json(legacy);
-        assert_eq!(parsed.saved_at, 0);
-        assert_eq!(parsed.buckets[&600]["Old"], [1, 1, 10, 0]);
     }
 
     fn rec(appid: u32, name: &str, mac: &str, bytes: u64, blocked: bool) -> FlowRecord {

@@ -1,13 +1,103 @@
 // SPDX-License-Identifier: MIT
 //! In-memory feature database: decrypt, parse, and query.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::model::App;
+use crate::model::{App, Protocol};
 use crate::{OafError, Result};
 
 use super::crypto;
 use super::format::{feature_to_text, parse_feature_text};
+
+/// Lookup tables over the flattened feature list, so a packet only has to test
+/// the handful of signatures that can possibly match it instead of all of them.
+#[derive(Debug, Clone, Default)]
+pub struct MatchIndex {
+    /// Domain → `(app index, feature index)`.
+    by_domain: HashMap<String, Vec<(usize, usize)>>,
+    /// `(protocol, exact port)` → `(app index, feature index)`.
+    by_port: HashMap<(Protocol, u16), Vec<(usize, usize)>>,
+    /// Signatures with neither a domain nor a single port: always considered.
+    always: Vec<(usize, usize)>,
+}
+
+impl MatchIndex {
+    fn build(apps: &[App]) -> Self {
+        let mut idx = MatchIndex::default();
+        for (ai, app) in apps.iter().enumerate() {
+            for (fi, f) in app.features.iter().enumerate() {
+                let domain = f
+                    .domain
+                    .as_deref()
+                    .map(|d| d.trim().to_ascii_lowercase())
+                    .filter(|d| !d.is_empty() && d != "*");
+                let exact_port = f.dest_port.filter(|p| p.start == p.end).map(|p| p.start);
+                match (domain, exact_port) {
+                    (Some(d), _) => idx.by_domain.entry(d).or_default().push((ai, fi)),
+                    (None, Some(p)) => idx
+                        .by_port
+                        .entry((f.protocol, p))
+                        .or_default()
+                        .push((ai, fi)),
+                    (None, None) => idx.always.push((ai, fi)),
+                }
+            }
+        }
+        idx
+    }
+
+    /// App indices (ascending, so first-match order is preserved) that can match
+    /// a packet with this protocol / destination port / host.
+    pub fn candidate_apps(&self, proto: Protocol, port: Option<u16>, host: &str) -> Vec<usize> {
+        let mut set: BTreeSet<usize> = BTreeSet::new();
+        for &(ai, _) in &self.always {
+            set.insert(ai);
+        }
+        if let Some(p) = port {
+            if let Some(v) = self.by_port.get(&(proto, p)) {
+                for &(ai, _) in v {
+                    set.insert(ai);
+                }
+            }
+        }
+        if !host.is_empty() {
+            // Signature domains are stored lower-case, and the host may not be.
+            let lowered;
+            let host = if host.bytes().any(|b| b.is_ascii_uppercase()) {
+                lowered = host.to_ascii_lowercase();
+                lowered.as_str()
+            } else {
+                host
+            };
+            // Walk the host and each parent domain: a signature stores the
+            // registrable domain, so `rr3---sn-x.googlevideo.com` finds it via
+            // the `googlevideo.com` suffix.
+            let mut rest = host;
+            loop {
+                if let Some(v) = self.by_domain.get(rest) {
+                    for &(ai, _) in v {
+                        set.insert(ai);
+                    }
+                }
+                match rest.split_once('.') {
+                    Some((_, parent)) if !parent.is_empty() => rest = parent,
+                    _ => break,
+                }
+            }
+        }
+        set.into_iter().collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.by_domain.values().map(Vec::len).sum::<usize>()
+            + self.by_port.values().map(Vec::len).sum::<usize>()
+            + self.always.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
 
 /// A fully loaded application feature database.
 #[derive(Debug, Clone, Default)]
@@ -16,9 +106,21 @@ pub struct FeatureDb {
     /// class_id -> display name, from `class` lines when present.
     pub class_names: BTreeMap<u32, String>,
     pub apps: Vec<App>,
+    /// Derived lookup tables. Keep in sync via [`FeatureDb::rebuild_index`]
+    /// after mutating `apps` directly.
+    pub index: MatchIndex,
 }
 
 impl FeatureDb {
+    /// Rebuild the lookup tables after mutating `apps`.
+    pub fn rebuild_index(&mut self) {
+        self.index = MatchIndex::build(&self.apps);
+    }
+
+    pub fn match_index(&self) -> &MatchIndex {
+        &self.index
+    }
+
     /// Parse a decrypted plaintext feature database.
     pub fn from_plaintext(data: &[u8]) -> Result<Self> {
         Self::parse(&String::from_utf8_lossy(data))
@@ -54,10 +156,12 @@ impl FeatureDb {
         if version.is_empty() {
             return Err(OafError::InvalidFeatureDb("missing version".into()));
         }
+        let index = MatchIndex::build(&apps);
         Ok(FeatureDb {
             version,
             class_names,
             apps,
+            index,
         })
     }
 

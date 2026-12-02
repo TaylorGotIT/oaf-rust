@@ -108,18 +108,46 @@ pub fn app_matches(app: &App, ctx: &MatchContext<'_>) -> bool {
 impl FeatureDb {
     /// Return the first app whose signature matches the flow, if any.
     pub fn match_app(&self, ctx: &MatchContext<'_>) -> Option<&App> {
-        if let Some(a) = self.apps.iter().find(|a| app_matches(a, ctx)) {
+        if let Some(a) = self.match_with(ctx, ctx.protocol) {
             return Some(a);
         }
         // QUIC carries the very same applications as TCP/443, but signatures are
         // usually written for TCP. Retry them when a UDP/443 flow matched nothing
         // of its own, so HTTP/3 traffic is not stuck as "QUIC".
         if ctx.protocol == Protocol::Udp && ctx.dest_port == Some(443) {
-            let as_tcp = MatchContext {
-                protocol: Protocol::Tcp,
-                ..ctx.clone()
-            };
-            return self.apps.iter().find(|a| app_matches(a, &as_tcp));
+            return self.match_with(ctx, Protocol::Tcp);
+        }
+        None
+    }
+
+    /// Match against the signatures of one transport, testing only the apps the
+    /// index says can possibly match.
+    fn match_with(&self, ctx: &MatchContext<'_>, proto: Protocol) -> Option<&App> {
+        let candidates = self
+            .match_index()
+            .candidate_apps(proto, ctx.dest_port, ctx.host());
+        if candidates.is_empty() {
+            return None;
+        }
+        if proto == ctx.protocol {
+            for ai in candidates {
+                let app = &self.apps[ai];
+                if app_matches(app, ctx) {
+                    return Some(app);
+                }
+            }
+            return None;
+        }
+        // Transport retry: the signatures say TCP while the packet is UDP.
+        let retry = MatchContext {
+            protocol: proto,
+            ..ctx.clone()
+        };
+        for ai in candidates {
+            let app = &self.apps[ai];
+            if app_matches(app, &retry) {
+                return Some(app);
+            }
         }
         None
     }
@@ -240,5 +268,32 @@ mod tests {
         };
         let app = db.match_app(&ctx).expect("matched");
         assert_eq!(app.appid, 1001);
+    }
+}
+
+#[cfg(test)]
+mod index_tests {
+    use super::*;
+    use crate::feature::db::FeatureDb;
+
+    #[test]
+    fn index_finds_domain_signature() {
+        let db =
+            FeatureDb::parse("version 1\napp 1001 1 Facebook tcp:443:example.com:*:*\n").unwrap();
+        let ctx = MatchContext {
+            protocol: Protocol::Tcp,
+            dest_port: Some(443),
+            payload: b"",
+            host: Some("example.com"),
+            uri: None,
+        };
+        let cands = db
+            .match_index()
+            .candidate_apps(Protocol::Tcp, Some(443), "example.com");
+        eprintln!("candidates = {cands:?}");
+        assert_eq!(
+            db.match_app(&ctx).map(|a| a.name.as_str()),
+            Some("Facebook")
+        );
     }
 }

@@ -106,13 +106,14 @@ fn candidates(store: &Store) -> http::Response {
 /// missing transport for `:443:` signatures.
 fn merge_features(store: &Store) -> http::Response {
     match store.merge_library() {
-        Ok((before, after, pruned)) => {
+        Ok(r) => {
             let published = store.publish().ok().map(|m| m.app_count);
             ok(json!({
                 "ok": true,
-                "features_before": before,
-                "features_after": after,
-                "candidates_pruned": pruned,
+                "features_before": r.features_before,
+                "features_after": r.features_after,
+                "candidates_pruned": r.candidates_pruned,
+                "appids_remapped": r.appids_remapped,
                 "apps": published,
             }))
         }
