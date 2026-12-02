@@ -7,3 +7,4 @@ Cargo.lock.orig
 target/
 
 /dist
+build.log
