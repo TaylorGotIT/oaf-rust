@@ -263,7 +263,8 @@ struct UserCmd {
 enum UserSub {
     /// List users/devices.
     List,
-    /// Add a user/device.
+    /// Add a user/device. <mac> may be an IP address when the traffic reaches
+    /// the sensor through a layer-3 hop (no client MAC is visible there).
     Add {
         mac: String,
         name: String,
@@ -1090,11 +1091,28 @@ fn cmd_record(cli: &Cli, cmd: &RecordSub) -> anyhow::Result<()> {
                         (d.mac.to_ascii_lowercase(), label)
                     })
                     .collect();
-                let label = |r: &oaf_core::record::ClientAppStat| match names
-                    .get(&r.mac.to_ascii_lowercase())
-                {
-                    Some(n) if !n.is_empty() => format!("{n} [{}]", r.client),
-                    _ => r.client.clone(),
+                let ip_names: std::collections::BTreeMap<String, String> = cfg
+                    .devices
+                    .iter()
+                    .filter(|d| !d.ip.is_empty())
+                    .map(|d| {
+                        let l = if d.name.is_empty() {
+                            d.user_id.clone()
+                        } else {
+                            d.name.clone()
+                        };
+                        (d.ip.clone(), l)
+                    })
+                    .collect();
+                let label = |r: &oaf_core::record::ClientAppStat| {
+                    let by_mac = names
+                        .get(&r.mac.to_ascii_lowercase())
+                        .filter(|n| !n.is_empty());
+                    let by_ip = ip_names.get(&r.client).filter(|n| !n.is_empty()).or(by_mac);
+                    match by_ip {
+                        Some(n) => format!("{n} [{}]", r.client),
+                        None => r.client.clone(),
+                    }
                 };
                 let rows: Vec<_> = rows
                     .iter()

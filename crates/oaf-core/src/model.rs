@@ -140,16 +140,26 @@ pub struct App {
     pub features: Vec<Feature>,
 }
 
-/// A user/device record bound to a MAC address.
+/// A user/device record bound to a MAC address, or to an IP when the traffic
+/// reaches the sensor through a layer-3 hop (then there is no client MAC).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Device {
+    #[serde(default)]
     pub mac: String,
+    #[serde(default)]
+    pub ip: String,
     pub name: String,
+    #[serde(default)]
     pub user_id: String,
 }
 
 impl Device {
     pub fn new(mac: String, name: String, user_id: String) -> Self {
-        Device { mac, name, user_id }
+        Device {
+            mac,
+            ip: String::new(),
+            name,
+            user_id,
+        }
     }
 }

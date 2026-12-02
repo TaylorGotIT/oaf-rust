@@ -326,6 +326,12 @@ pub struct StatsIndex {
     /// Client IP → MAC, learnt from the outbound direction.
     #[serde(default)]
     pub client_macs: BTreeMap<String, String>,
+    /// MAC → the one client IP it was seen for.
+    #[serde(default)]
+    pub mac_owner: BTreeMap<String, String>,
+    /// MACs seen for several IPs — a router/gateway, not a client.
+    #[serde(default)]
+    pub shared_macs: std::collections::BTreeSet<String>,
 }
 
 impl StatsIndex {
@@ -375,7 +381,23 @@ impl StatsIndex {
                 ce[3] += 1;
             }
             if !rec.src_mac.is_empty() && crate::filter::is_local_ip(&rec.src_ip) {
-                self.client_macs.insert(client, rec.src_mac.clone());
+                // Behind a layer-3 hop every client shares the router's MAC, so
+                // a MAC that shows up for several IPs is dropped instead of being
+                // attributed to one of them.
+                let mac = rec.src_mac.to_ascii_lowercase();
+                match self.mac_owner.get(&mac) {
+                    Some(prev) if prev != &client => {
+                        self.shared_macs.insert(mac.clone());
+                        self.client_macs.retain(|_, m| m != &mac);
+                    }
+                    Some(_) => {}
+                    None => {
+                        self.mac_owner.insert(mac.clone(), client.clone());
+                    }
+                }
+                if !self.shared_macs.contains(&mac) {
+                    self.client_macs.insert(client, mac);
+                }
             }
         }
     }

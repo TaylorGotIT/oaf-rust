@@ -327,8 +327,26 @@ impl Config {
         self.whitelist_domains.retain(|d| d != domain);
     }
 
-    pub fn upsert_device(&mut self, mac: &str, name: &str, user_id: &str) {
-        let mac = normalize_mac(mac);
+    /// Add or update a device. The identifier may be a MAC **or** an IP
+    /// address: behind a layer-3 hop the frame's MAC belongs to the router, so
+    /// users have to be bound by IP there.
+    pub fn upsert_device(&mut self, ident: &str, name: &str, user_id: &str) {
+        let ip = ident.trim();
+        if ip.parse::<std::net::IpAddr>().is_ok() {
+            if let Some(d) = self.devices.iter_mut().find(|d| d.ip == ip) {
+                d.name = name.to_string();
+                d.user_id = user_id.to_string();
+                return;
+            }
+            self.devices.push(Device {
+                mac: String::new(),
+                ip: ip.to_string(),
+                name: name.to_string(),
+                user_id: user_id.to_string(),
+            });
+            return;
+        }
+        let mac = normalize_mac(ident);
         if let Some(d) = self.devices.iter_mut().find(|d| d.mac == mac) {
             d.name = name.to_string();
             d.user_id = user_id.to_string();
@@ -338,10 +356,13 @@ impl Config {
         }
     }
 
-    pub fn remove_device(&mut self, mac: &str) -> bool {
-        let mac = normalize_mac(mac);
+    pub fn remove_device(&mut self, ident: &str) -> bool {
+        let ip = ident.trim();
+        let is_ip = ip.parse::<std::net::IpAddr>().is_ok();
+        let mac = normalize_mac(ident);
         let before = self.devices.len();
-        self.devices.retain(|d| d.mac != mac);
+        self.devices
+            .retain(|d| if is_ip { d.ip != ip } else { d.mac != mac });
         self.devices.len() != before
     }
 }
