@@ -47,44 +47,31 @@ jobs:
           sudo apt-get install -y --no-install-recommends musl-tools perl
           rustup target add ${{ matrix.target }}
 
-      - name: Cache aarch64 musl cross toolchain
+      - name: Install cross (aarch64 toolchain via container)
         if: matrix.arch == 'aarch64'
-        id: tc
-        uses: actions/cache@v4
+        uses: taiki-e/install-action@v2
         with:
-          path: /opt/aarch64-linux-musl-cross
-          key: aarch64-linux-musl-cross-20240501
+          tool: cross
 
-      - name: Install aarch64 musl cross toolchain
-        if: matrix.arch == 'aarch64' && steps.tc.outputs.cache-hit != 'true'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends perl
-          curl -fsSL --retry 3 https://musl.cc/aarch64-linux-musl-cross.tgz -o /tmp/tc.tgz
-          sudo mkdir -p /opt
-          sudo tar -xzf /tmp/tc.tgz -C /opt
-
-      - name: Enable aarch64 toolchain
+      - name: Add aarch64 rust target
         if: matrix.arch == 'aarch64'
-        run: |
-          rustup target add ${{ matrix.target }}
-          echo "/opt/aarch64-linux-musl-cross/bin" >> "$GITHUB_PATH"
+        run: rustup target add ${{ matrix.target }}
 
-      - name: Build static binaries (TLS enabled)
+      - name: Build static binaries (x86_64, TLS enabled)
+        if: matrix.arch == 'x86_64'
         run: |
           set -eu
-          case "${{ matrix.arch }}" in
-            x86_64)
-              export CC_x86_64_unknown_linux_musl=musl-gcc
-              export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
-              ;;
-            aarch64)
-              export CC_aarch64_unknown_linux_musl=aarch64-linux-musl-gcc
-              export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-musl-gcc
-              ;;
-          esac
+          export CC_x86_64_unknown_linux_musl=musl-gcc
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
           cargo build --release --locked -p oafctl --features tls --target ${{ matrix.target }}
           cargo build --release --locked -p oafsrv --features tls --target ${{ matrix.target }}
+
+      - name: Build static binaries (aarch64, TLS enabled)
+        if: matrix.arch == 'aarch64'
+        run: |
+          set -eu
+          cross build --release --locked -p oafctl --features tls --target ${{ matrix.target }}
+          cross build --release --locked -p oafsrv --features tls --target ${{ matrix.target }}
 
       - name: Package release assets
         run: |
