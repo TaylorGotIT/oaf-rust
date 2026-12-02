@@ -180,6 +180,7 @@ impl RecordStore {
     /// Read all records, oldest first (rotated parts, then the live file).
     pub fn read_all(&self) -> Result<Vec<FlowRecord>> {
         let mut out = Vec::new();
+        let mut skipped = 0usize;
         let mut paths = self.rotated_files();
         paths.push(self.records_file());
         for path in paths {
@@ -192,10 +193,17 @@ impl RecordStore {
                 if line.trim().is_empty() {
                     continue;
                 }
-                let rec: FlowRecord = serde_json::from_str(&line)
-                    .map_err(|e| OafError::Config(format!("bad record line: {e}")))?;
+                // A torn line (power loss, daemon killed mid-write) must not make
+                // every query fail: skip it and keep going.
+                let Ok(rec) = serde_json::from_str::<FlowRecord>(&line) else {
+                    skipped += 1;
+                    continue;
+                };
                 out.push(rec);
             }
+        }
+        if skipped > 0 {
+            eprintln!("oafctl: skipped {skipped} malformed record line(s)");
         }
         Ok(out)
     }
