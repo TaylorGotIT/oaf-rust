@@ -467,9 +467,9 @@ impl Store {
         let mut head = String::new();
         let (mut before, mut after) = (0usize, 0usize);
         // One library row per approved candidate means the same app can appear
-        // many times; group by (appid, class, name) so they collapse into one.
+        // many times; group by appid (the identity) so they collapse into one.
         let mut groups: Vec<(String, String, String, Vec<String>)> = Vec::new();
-        let mut index: BTreeMap<(String, String, String), usize> = BTreeMap::new();
+        let mut index: BTreeMap<String, usize> = BTreeMap::new();
 
         for line in text.lines() {
             let trimmed = line.trim();
@@ -490,8 +490,7 @@ impl Store {
                     continue;
                 }
                 before += 1;
-                let key = (id.clone(), class.clone(), name.clone());
-                let idx = *index.entry(key).or_insert_with(|| {
+                let idx = *index.entry(id.clone()).or_insert_with(|| {
                     groups.push((id.clone(), class.clone(), name.clone(), Vec::new()));
                     groups.len() - 1
                 });
