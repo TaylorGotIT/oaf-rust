@@ -95,7 +95,7 @@
   <div class="bar">
     <input id="rq" placeholder="筛选 host / appid / 端口" size="22" oninput="renderReview()">
     <span class="muted">点表头排序（再点切换升降序）</span>
-    <button class="danger" onclick="deleteNoHost()">删除无域名</button>
+    <button class="danger" id="delNoHostBtn" onclick="deleteNoHost()" style="display:none">删除无域名</button>
     <span id="rstat" class="muted"></span>
   </div>
   <div class="card">
@@ -365,6 +365,7 @@ function renderReview() {
   if ($('#rstat')) {
     $('#rstat').textContent = `共 ${reviewRows.length} 条，无域名 ${noHost} 条` + (q ? `，筛选后 ${rows.length} 条` : '');
   }
+  updateNoHostBtn(noHost);
   document.querySelectorAll('th[data-key]').forEach((th) => {
     const active = th.dataset.key === sortKey;
     th.classList.toggle('sorted', active);
@@ -373,8 +374,16 @@ function renderReview() {
   });
 }
 
-async function deleteNoHost() {
-  const ids = reviewRows.filter((c) => !c.host).map((c) => c.id);
+/// The client never uploads host-less flows any more, so this cleanup is only
+/// useful for reports posted by older/foreign clients — show it only then.
+function updateNoHostBtn(n) {
+  const b = $('#delNoHostBtn');
+  if (!b) return;
+  b.style.display = n > 0 ? '' : 'none';
+  b.textContent = n > 0 ? `删除无域名 (${n})` : '删除无域名';
+}
+
+async function deleteNoHost() {  const ids = reviewRows.filter((c) => !c.host).map((c) => c.id);
   if (!ids.length) { setMsg('没有无域名的候选'); return; }
   if (!confirm('删除 ' + ids.length + ' 条无域名的候选？')) return;
   const r = await fetch('/v1/candidates/delete', {
@@ -418,6 +427,7 @@ function removeReviewRow(id) {
   if ($('#rstat')) {
     $('#rstat').textContent = `共 ${reviewRows.length} 条，无域名 ${noHost} 条`;
   }
+  updateNoHostBtn(noHost);
   if (!reviewRows.length) $('#empty').style.display = 'block';
 }
 
