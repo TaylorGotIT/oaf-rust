@@ -38,6 +38,13 @@
   .muted { color: #8b949e; }
   .pill { display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: 12px; background: #ddf4e4; color: #116329; }
   .pill.pending { background: #fff1d6; color: #9a6700; }
+  /* Inline (spreadsheet-style) editing in the feature library. */
+  .cell-edit { width: 100%; box-sizing: border-box; border: 1px solid transparent; background: transparent; padding: 3px 5px; }
+  .cell-edit:hover { border-color: #d0d7de; background: #fff; }
+  .cell-edit:focus { border-color: #1f6feb; background: #fff; outline: none; box-shadow: 0 0 0 2px #dbeafe; }
+  tbody tr.dirty td { background: #fffbe6; }
+  tbody tr.dirty td:first-child { box-shadow: inset 3px 0 0 #d4a72c; }
+  button[disabled] { opacity: .5; cursor: not-allowed; }
   .appicon { width: 16px; height: 16px; vertical-align: -3px; margin-right: 5px; flex: none; display: inline-block; }
   .appicon svg { width: 100%; height: 100%; display: block; }
   .dlg { display: none; position: fixed; inset: 0; background: rgba(0,0,0,.35); align-items: center; justify-content: center; z-index: 50; }
@@ -131,6 +138,8 @@
     <button class="danger" onclick="batchDeleteApps()">批量删除</button>
     <button class="primary" onclick="aiIcons()">AI 补全图标</button>
     <button class="ok" onclick="mergeFeatures()" title="把同一 CDN 的多个主机名合并成主域名，并给 443 补上 TCP/UDP 两种协议">合并 CDN 条目</button>
+    <button class="ok" id="appSaveBtn" onclick="saveAppEdits()" disabled title="表格里改完后点这里提交">保存修改</button>
+    <button id="appDiscardBtn" onclick="discardAppEdits()" disabled title="放弃未保存的表格修改">放弃修改</button>
     <button onclick="loadApps()">刷新</button>
     <span id="appMsg"></span>
     <span id="appStat" class="muted"></span>
@@ -463,6 +472,8 @@ async function publish() {
 
 /* ---------------- 特征库 ---------------- */
 let appRows = [];
+// Inline edits staged until the user presses 保存修改: appid -> {class_id,name,feature}
+let appEdits = new Map();
 let appSortKey = 'appid';
 let appSortDir = 1;
 
@@ -524,13 +535,20 @@ function renderApps() {
   const tb = $('#appTbl tbody'); tb.innerHTML = '';
   $('#appEmpty').style.display = rows.length ? 'none' : 'block';
   for (const a of rows) {
+    const ed = appEdits.get(Number(a.id));
+    const cls = ed ? ed.class_id : a.class_id;
+    const name = ed ? ed.name : a.name;
+    const feat = ed ? ed.feature : a.feature;
     const tr = document.createElement('tr');
     tr.dataset.id = a.id; tr.dataset.cls = a.class_id; tr.dataset.name = a.name; tr.dataset.feature = a.feature;
+    if (ed) tr.classList.add('dirty');
     tr.innerHTML =
       '<td><input type="checkbox" class="sel-app" data-id="' + esc(a.id) + '"></td>' +
-      '<td>' + esc(a.id) + '</td><td>' + esc(a.class_id) + '</td>' +
-      '<td>' + iconFor(a.name) + esc(a.name) + '</td><td>' + esc(a.feature) + (a.pending ? ' <span class="pill pending">待发布</span>' : '') + '</td>' +
-      '<td><button onclick="editApp(' + a.id + ')">编辑</button> <button class="danger" onclick="delApp(' + a.id + ')">删除</button> <button onclick=\'setIcon(' + JSON.stringify(a.name) + ')\'>改图标</button></td>';
+      '<td>' + esc(a.id) + '</td>' +
+      '<td>' + cellInput(a.id, 'class_id', cls, 'width:64px') + '</td>' +
+      '<td>' + iconFor(name) + cellInput(a.id, 'name', name) + '</td>' +
+      '<td>' + cellInput(a.id, 'feature', feat) + (a.pending ? ' <span class="pill pending">待发布</span>' : '') + '</td>' +
+      '<td><button class="danger" onclick="delApp(' + a.id + ')">删除</button> <button onclick=\'setIcon(' + JSON.stringify(a.name) + ')\'>改图标</button></td>';
     tb.appendChild(tr);
   }
   document.querySelectorAll('th[data-akey]').forEach((th) => {
@@ -546,17 +564,109 @@ function renderApps() {
       (pending ? `（待发布 ${pending}）` : '') +
       (q ? `，筛选后 ${rows.length} 个` : '');
   }
+  updateAppSaveBtn();
 }
 
-function editApp(id) {
-  const tr = document.querySelector('#appTbl tbody tr[data-id="' + id + '"]');
-  if (!tr) return;
-  $('#a_id').value = tr.dataset.id;
-  $('#a_cls').value = tr.dataset.cls;
-  $('#a_name').value = tr.dataset.name;
-  $('#a_feat').value = tr.dataset.feature;
-  setAppMsg('编辑中：' + tr.dataset.name);
+/* ---------------- 特征库：表格内直接编辑 ---------------- */
+
+/// Borderless input that looks like the cell text until focused.
+function cellInput(id, field, value, style) {
+  return (
+    '<input class="cell-edit" data-id="' + esc(id) + '" data-field="' + field + '"' +
+    (style ? ' style="' + style + '"' : '') +
+    ' value="' + esc(value == null ? '' : String(value)) + '">'
+  );
 }
+
+/// Stage one cell change (called from the delegated `input` listener).
+function stageAppEdit(el) {
+  const id = Number(el.dataset.id);
+  const field = el.dataset.field;
+  const base = appRows.find((r) => Number(r.id) === id);
+  if (!base) return;
+  const cur = appEdits.get(id) || {
+    id,
+    class_id: base.class_id,
+    name: base.name,
+    feature: base.feature,
+  };
+  if (field === 'class_id') cur.class_id = Number(el.value) || 0;
+  else cur[field] = el.value;
+  appEdits.set(id, cur);
+  const tr = el.closest('tr');
+  if (tr) tr.classList.add('dirty');
+  updateAppSaveBtn();
+}
+
+function updateAppSaveBtn() {
+  const n = appEdits.size;
+  const save = $('#appSaveBtn');
+  const undo = $('#appDiscardBtn');
+  if (save) {
+    save.disabled = n === 0;
+    save.textContent = n ? `保存修改 (${n})` : '保存修改';
+  }
+  if (undo) undo.disabled = n === 0;
+}
+
+function discardAppEdits() {
+  if (!appEdits.size) return;
+  if (!confirm('放弃 ' + appEdits.size + ' 个应用的未保存修改？')) return;
+  appEdits.clear();
+  updateAppSaveBtn();
+  renderApps();
+}
+
+async function saveAppEdits() {
+  if (!appEdits.size) return;
+  const items = [...appEdits.values()];
+  const errs = [];
+  let ok = 0;
+  for (const it of items) {
+    const body = {
+      id: Number(it.id),
+      class_id: Number(it.class_id) || 0,
+      name: String(it.name || '').trim(),
+      feature: String(it.feature || '').trim(),
+    };
+    if (!body.name || !body.feature) {
+      errs.push(body.id + ': 应用名/特征不能为空');
+      continue;
+    }
+    try {
+      const r = await fetch('/v1/apps', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const j = await r.json();
+      if (j.ok) ok++;
+      else errs.push(body.id + ': ' + (j.error || JSON.stringify(j)));
+    } catch (e) {
+      errs.push(body.id + ': ' + e.message);
+    }
+  }
+  appEdits.clear();
+  updateAppSaveBtn();
+  await loadApps();
+  setAppMsg(
+    `✓ 已保存 ${ok} 项` + (errs.length ? `，失败 ${errs.length} 项（${errs.slice(0, 3).join('；')}）` : '')
+  );
+}
+
+// Any keystroke inside a cell input stages it.
+document.addEventListener('input', (e) => {
+  const el = e.target;
+  if (el && el.classList && el.classList.contains('cell-edit')) stageAppEdit(el);
+});
+
+// Leaving with unsaved edits asks first.
+window.addEventListener('beforeunload', (e) => {
+  if (appEdits.size) {
+    e.preventDefault();
+    e.returnValue = '';
+  }
+});
 
 function resetAppForm() {
   $('#a_id').value = ''; $('#a_cls').value = '0'; $('#a_name').value = ''; $('#a_feat').value = '';
