@@ -1076,23 +1076,57 @@ fn cmd_record(cli: &Cli, cmd: &RecordSub) -> anyhow::Result<()> {
             if matches!(cli.output, OutputFormat::Json) {
                 print(cli, &serde_json::to_value(&rows)?);
             } else {
+                // Resolve MAC -> configured device/user name, so the table reads
+                // "which person", not just "which IP".
+                let names: std::collections::BTreeMap<String, String> = cfg
+                    .devices
+                    .iter()
+                    .map(|d| {
+                        let label = if d.name.is_empty() {
+                            d.user_id.clone()
+                        } else {
+                            d.name.clone()
+                        };
+                        (d.mac.to_ascii_lowercase(), label)
+                    })
+                    .collect();
+                let label = |r: &oaf_core::record::ClientAppStat| match names
+                    .get(&r.mac.to_ascii_lowercase())
+                {
+                    Some(n) if !n.is_empty() => format!("{n} [{}]", r.client),
+                    _ => r.client.clone(),
+                };
+                let rows: Vec<_> = rows
+                    .iter()
+                    .filter(|r| match client.as_deref() {
+                        None => true,
+                        Some(q) => {
+                            let q = q.to_ascii_lowercase();
+                            let n = names
+                                .get(&r.mac.to_ascii_lowercase())
+                                .map(|s| s.to_ascii_lowercase())
+                                .unwrap_or_default();
+                            n.contains(&q) || r.client.to_ascii_lowercase().contains(&q)
+                        }
+                    })
+                    .collect();
                 println!(
-                    "{:<22} {:<20} {:<24} {:>8} {:>11}",
+                    "{:<34} {:<20} {:<26} {:>8} {:>11}",
                     "client", "mac", "app", "flows", "traffic"
                 );
-                println!("{}", "-".repeat(90));
+                println!("{}", "-".repeat(102));
                 for r in &rows {
                     println!(
-                        "{:<22} {:<20} {:<24} {:>8} {:>11}",
-                        r.client,
+                        "{:<34} {:<20} {:<26} {:>8} {:>11}",
+                        label(r),
                         if r.mac.is_empty() { "-" } else { &r.mac },
                         r.app_name,
                         r.flows,
                         human_bytes(r.bytes)
                     );
                 }
-                let clients: std::collections::BTreeSet<&str> =
-                    rows.iter().map(|r| r.client.as_str()).collect();
+                let clients: std::collections::BTreeSet<String> =
+                    rows.iter().map(|r| r.client.clone()).collect();
                 let total: u64 = rows.iter().map(|r| r.bytes).sum();
                 println!(
                     "共 {} 行 / {} 个客户端，合计 {}",
