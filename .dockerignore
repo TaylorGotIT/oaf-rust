@@ -1,0 +1,11 @@
+.git
+.github
+target
+dist
+OAF-upload
+docs
+examples
+tests
+scripts
+*.ipk
+*.tar.gz

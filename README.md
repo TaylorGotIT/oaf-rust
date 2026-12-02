@@ -31,12 +31,13 @@ HTTPS 选项：`--insecure`（跳过证书校验，仅测试用）、`--ca <ca.p
 
 | 产物 | 说明 |
 |---|---|
-| `oafctl_<ver>_x86_64.ipk` | OpenWrt / ImmortalWrt 安装包 |
-| `oafctl_<ver>_x86_64-linux.tar.gz` | 静态 musl 客户端（任意 Linux，无运行时依赖） |
-| `oafsrv_<ver>_x86_64-linux.tar.gz` | 静态 musl 服务端 |
+| `oafctl_<ver>_x86_64.ipk` | OpenWrt / ImmortalWrt（x86_64） |
+| `oafctl_<ver>_aarch64_cortex-a53.ipk` 等 | OpenWrt（ARM64，另含 `cortex-a72` / `aarch64_generic`） |
+| `oafctl_<ver>_{x86_64,aarch64}-linux.tar.gz` | 静态 musl 客户端（任意 Linux，无运行时依赖） |
+| `oafsrv_<ver>_{x86_64,aarch64}-linux.tar.gz` | 静态 musl 服务端 |
 | `SHA256SUMS-<ver>.txt` | 校验和 |
-| `ghcr.io/taylorgotit/oaf-rust-server` | 服务端容器镜像（`:<ver>` + `:latest`） |
-| `ghcr.io/taylorgotit/oaf-rust-client` | 客户端容器镜像（`:<ver>` + `:latest`） |
+| `ghcr.io/taylorgotit/oaf-rust-server` | 服务端镜像（`linux/amd64` + `linux/arm64`） |
+| `ghcr.io/taylorgotit/oaf-rust-client` | 客户端镜像（`linux/amd64` + `linux/arm64`） |
 
 容器用法（含 compose 示例、capability 与网络要求）见 [docs/DOCKER.md](docs/DOCKER.md)。
 

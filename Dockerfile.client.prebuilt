@@ -1,0 +1,21 @@
+# syntax=docker/dockerfile:1
+#
+# Prebuilt variant used by CI for multi-arch images: expects the cross-compiled
+# static binaries under build/<docker-arch>/ (amd64 | arm64).
+#
+# For a from-source build use Dockerfile.client instead.
+
+FROM debian:bookworm-slim
+ARG TARGETARCH
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+         ca-certificates iproute2 iptables nftables \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --chmod=0755 build/${TARGETARCH}/oafctl /usr/local/bin/oafctl
+RUN mkdir -p /etc/oaf /var/lib/oaf
+
+VOLUME ["/etc/oaf", "/var/lib/oaf"]
+ENTRYPOINT ["/usr/local/bin/oafctl"]
+CMD ["--help"]

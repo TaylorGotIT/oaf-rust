@@ -2,12 +2,33 @@
 
 两种镜像都从 GitHub Container Registry 获取，打 tag 时由 CI 自动发布：
 
-| 镜像 | 用途 |
-|---|---|
-| `ghcr.io/taylorgotit/oaf-rust-server` | 签名服务端 + 审核控制台 |
-| `ghcr.io/taylorgotit/oaf-rust-client` | 网关客户端（抓包 / 识别 / 拦截） |
+| 镜像 | 用途 | 支持架构 |
+|---|---|---|
+| `ghcr.io/taylorgotit/oaf-rust-server` | 签名服务端 + 审核控制台 | `linux/amd64`、`linux/arm64` |
+| `ghcr.io/taylorgotit/oaf-rust-client` | 网关客户端（抓包 / 识别 / 拦截） | `linux/amd64`、`linux/arm64` |
 
-镜像同时带 `:<version>` 和 `:latest` 两种标签。
+镜像同时带 `:<version>` 和 `:latest` 两种标签；`docker pull` 会自动选择本机架构。
+
+---
+
+## 0. 自己构建镜像
+
+仓库里有两套 Dockerfile：
+
+| 文件 | 用途 |
+|---|---|
+| `Dockerfile.server` / `Dockerfile.client` | **从源码构建**（需 Docker 内能联网拉 crates.io） |
+| `Dockerfile.{server,client}.prebuilt` | **用预编译二进制**（CI 用，避免 QEMU 里编译 Rust） |
+
+```bash
+# 源码构建（本机架构）
+docker build -f Dockerfile.server -t oaf-rust-server .
+
+# 预编译方式（多架构）
+#   先把 build/amd64/{oafctl,oafsrv} 和 build/arm64/... 放好
+docker buildx build -f Dockerfile.server.prebuilt \
+  --platform linux/amd64,linux/arm64 -t oaf-rust-server .
+```
 
 ---
 
@@ -107,10 +128,15 @@ docker compose logs -f client
 OpenWrt 上不建议跑容器，直接用 `.ipk`：
 
 ```bash
-opkg install oafctl_<version>_x86_64.ipk
+opkg install oafctl_<version>_x86_64.ipk            # x86_64 软路由
+opkg install oafctl_<version>_aarch64_cortex-a53.ipk # ARM64（a53/a72/generic 各一份）
 # 编辑 /etc/oaf/config.toml
 /etc/init.d/oafctl enable && /etc/init.d/oafctl start
 ```
+
+`.ipk` 的 `Architecture` 字段必须和路由器一致（用 `opkg print-architecture` 查）。
+CI 对 ARM64 会产出三个名字，装的时候选本机匹配的那个；如果都不匹配，
+可以直接用 `tar.gz` 里的二进制覆盖 `/usr/bin/oafctl`。
 
 `.ipk` 由 CI 在每次发版时生成，见 release 页面。
 

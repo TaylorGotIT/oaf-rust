@@ -7,11 +7,16 @@
 #
 # Usage (from repo root, after building the musl target, optionally with TLS):
 #   cargo build -p oafctl --release --target x86_64-unknown-linux-musl [--features tls]
-#   sh packaging/build-ipk.sh [musl-binary] [version]
+#   sh packaging/build-ipk.sh [musl-binary] [version] [openwrt-arch]
+#
+# `openwrt-arch` is the value written to the package's `Architecture:` field and
+# used in the output filename. opkg compares it against its configured arches, so
+# pass the router's arch name (e.g. x86_64, aarch64_cortex-a53, aarch64_generic).
 set -e
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="${1:-$ROOT/target/x86_64-unknown-linux-musl/release/oafctl}"
 VERSION="${2:-0.2.2}"
+ARCH="${3:-x86_64}"
 OUT="$ROOT/dist"
 mkdir -p "$OUT"
 
@@ -23,7 +28,7 @@ mkdir -p "$CONTROL" "$DATA/usr/bin" "$DATA/etc/oaf" "$DATA/etc/init.d"
 cat > "$CONTROL/control" <<EOF
 Package: oafctl
 Version: $VERSION
-Architecture: x86_64
+Architecture: $ARCH
 Maintainer: OAF-Rust contributors
 Section: net
 Priority: optional
@@ -105,5 +110,5 @@ cd "$STAGE"
 tar -czf control.tar.gz -C control .
 tar -czf data.tar.gz -C data .
 printf '2.0\n' > debian-binary
-tar -czf "$OUT/oafctl_${VERSION}_x86_64.ipk" -C "$STAGE" ./debian-binary ./data.tar.gz ./control.tar.gz
-echo "built: $OUT/oafctl_${VERSION}_x86_64.ipk ($(wc -c < "$OUT/oafctl_${VERSION}_x86_64.ipk") bytes)"
+tar -czf "$OUT/oafctl_${VERSION}_${ARCH}.ipk" -C "$STAGE" ./debian-binary ./data.tar.gz ./control.tar.gz
+echo "built: $OUT/oafctl_${VERSION}_${ARCH}.ipk ($(wc -c < "$OUT/oafctl_${VERSION}_${ARCH}.ipk") bytes)"

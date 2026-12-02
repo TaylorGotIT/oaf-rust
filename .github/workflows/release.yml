@@ -1,11 +1,11 @@
-# Release pipeline: builds static Linux binaries, the OpenWrt package, the
-# container images, and publishes a GitHub Release with all of them attached.
+# Release pipeline: static Linux binaries (x86_64 + aarch64), OpenWrt packages,
+# multi-arch container images, and a GitHub Release carrying all of them.
 #
-#   git tag -a v0.4.72 -m "..." && git push origin v0.4.72
+#   git tag -a v0.4.73 -m "..." && git push origin v0.4.73
 #
-# Images are published to the GitHub Container Registry:
-#   ghcr.io/<owner>/oaf-rust-server:<version>  (also :latest)
-#   ghcr.io/<owner>/oaf-rust-client:<version>  (also :latest)
+# Images (linux/amd64 + linux/arm64):
+#   ghcr.io/<owner>/oaf-rust-server:<version>|latest
+#   ghcr.io/<owner>/oaf-rust-client:<version>|latest
 
 name: release
 
@@ -20,73 +20,159 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  TARGET: x86_64-unknown-linux-musl
 
 jobs:
   binaries:
-    name: Linux binaries + OpenWrt package
+    name: binaries (${{ matrix.arch }})
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            target: x86_64-unknown-linux-musl
+            ipk_archs: "x86_64"
+          - arch: aarch64
+            target: aarch64-unknown-linux-musl
+            # One binary, several OpenWrt arch names: opkg compares the package's
+            # Architecture field with the router's configured arches.
+            ipk_archs: "aarch64_cortex-a53 aarch64_cortex-a72 aarch64_generic"
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install musl toolchain
+      - name: Install x86_64 musl toolchain
+        if: matrix.arch == 'x86_64'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends musl-tools perl
-          rustup target add "$TARGET"
+          rustup target add ${{ matrix.target }}
 
-      - name: Build oafctl (static, TLS)
-        env:
-          CC_x86_64_unknown_linux_musl: musl-gcc
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
-        run: cargo build --release --locked -p oafctl --features tls --target "$TARGET"
+      - name: Cache aarch64 musl cross toolchain
+        if: matrix.arch == 'aarch64'
+        id: tc
+        uses: actions/cache@v4
+        with:
+          path: /opt/aarch64-linux-musl-cross
+          key: aarch64-linux-musl-cross-20240501
 
-      - name: Build oafsrv (static, TLS)
-        env:
-          CC_x86_64_unknown_linux_musl: musl-gcc
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
-        run: cargo build --release --locked -p oafsrv --features tls --target "$TARGET"
+      - name: Install aarch64 musl cross toolchain
+        if: matrix.arch == 'aarch64' && steps.tc.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends perl
+          curl -fsSL --retry 3 https://musl.cc/aarch64-linux-musl-cross.tgz -o /tmp/tc.tgz
+          sudo mkdir -p /opt
+          sudo tar -xzf /tmp/tc.tgz -C /opt
+
+      - name: Enable aarch64 toolchain
+        if: matrix.arch == 'aarch64'
+        run: |
+          rustup target add ${{ matrix.target }}
+          echo "/opt/aarch64-linux-musl-cross/bin" >> "$GITHUB_PATH"
+
+      - name: Build static binaries (TLS enabled)
+        run: |
+          set -eu
+          case "${{ matrix.arch }}" in
+            x86_64)
+              export CC_x86_64_unknown_linux_musl=musl-gcc
+              export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
+              ;;
+            aarch64)
+              export CC_aarch64_unknown_linux_musl=aarch64-linux-musl-gcc
+              export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-musl-gcc
+              ;;
+          esac
+          cargo build --release --locked -p oafctl --features tls --target ${{ matrix.target }}
+          cargo build --release --locked -p oafsrv --features tls --target ${{ matrix.target }}
 
       - name: Package release assets
         run: |
           set -eu
           VERSION="${GITHUB_REF_NAME#v}"
+          BIN_DIR="target/${{ matrix.target }}/release"
           rm -rf dist && mkdir -p dist
-          sh packaging/build-ipk.sh "target/$TARGET/release/oafctl" "$VERSION"
 
-          cd "target/$TARGET/release"
-          tar -czf "$GITHUB_WORKSPACE/dist/oafctl_${VERSION}_x86_64-linux.tar.gz" oafctl
-          tar -czf "$GITHUB_WORKSPACE/dist/oafsrv_${VERSION}_x86_64-linux.tar.gz" oafsrv
+          # OpenWrt packages (one per arch name, same static binary)
+          for a in ${{ matrix.ipk_archs }}; do
+            sh packaging/build-ipk.sh "$BIN_DIR/oafctl" "$VERSION" "$a"
+          done
 
-          cd "$GITHUB_WORKSPACE/dist"
-          sha256sum ./* > "SHA256SUMS-${VERSION}.txt"
-          ls -l
+          # Plain Linux tarballs
+          tar -czf "dist/oafctl_${VERSION}_${{ matrix.arch }}-linux.tar.gz" -C "$BIN_DIR" oafctl
+          tar -czf "dist/oafsrv_${VERSION}_${{ matrix.arch }}-linux.tar.gz" -C "$BIN_DIR" oafsrv
 
-      - uses: actions/upload-artifact@v4
+          ls -l dist
+
+      - name: Upload release assets
+        uses: actions/upload-artifact@v4
         with:
-          name: dist
+          name: dist-${{ matrix.arch }}
           path: dist/*
           if-no-files-found: error
 
-      - name: Publish GitHub Release
+      - name: Upload raw binaries (for the image job)
+        uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.arch }}
+          path: |
+            target/${{ matrix.target }}/release/oafctl
+            target/${{ matrix.target }}/release/oafsrv
+          if-no-files-found: error
+
+  release:
+    name: GitHub Release
+    needs: binaries
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum ./* > "SHA256SUMS-${GITHUB_REF_NAME#v}.txt"
+          ls -l
+
+      - name: Publish
         uses: softprops/action-gh-release@v2
         with:
           files: dist/*
           generate_release_notes: true
           fail_on_unmatched_files: true
 
-  docker:
-    name: Container images
+  images:
+    name: Container images (amd64 + arm64)
+    needs: binaries
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
-      - name: Compute lowercase image namespace
+      - name: Fetch prebuilt binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: bin-*
+          path: build-tmp
+
+      - name: Arrange per-arch build context
+        run: |
+          set -eu
+          mkdir -p build/amd64 build/arm64
+          cp build-tmp/bin-x86_64/oafctl build-tmp/bin-x86_64/oafsrv build/amd64/
+          cp build-tmp/bin-aarch64/oafctl build-tmp/bin-aarch64/oafsrv build/arm64/
+          chmod 0755 build/amd64/* build/arm64/*
+          ls -l build/amd64 build/arm64
+
+      - name: Compute image namespace
         run: |
           OWNER="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
           echo "IMAGE_NS=ghcr.io/${OWNER}" >> "$GITHUB_ENV"
           echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
 
+      - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
 
       - uses: docker/login-action@v3
@@ -99,10 +185,9 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
-          file: Dockerfile.server
+          file: Dockerfile.server.prebuilt
+          platforms: linux/amd64,linux/arm64
           push: true
-          # Skip the SBOM/provenance manifest: it shows up as an "unknown/unknown"
-          # platform in the tag index and makes older Docker clients complain.
           provenance: false
           sbom: false
           tags: |
@@ -117,7 +202,8 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
-          file: Dockerfile.client
+          file: Dockerfile.client.prebuilt
+          platforms: linux/amd64,linux/arm64
           push: true
           provenance: false
           sbom: false
