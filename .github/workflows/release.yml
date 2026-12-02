@@ -101,6 +101,10 @@ jobs:
           context: .
           file: Dockerfile.server
           push: true
+          # Skip the SBOM/provenance manifest: it shows up as an "unknown/unknown"
+          # platform in the tag index and makes older Docker clients complain.
+          provenance: false
+          sbom: false
           tags: |
             ${{ env.IMAGE_NS }}/oaf-rust-server:${{ env.VERSION }}
             ${{ env.IMAGE_NS }}/oaf-rust-server:latest
@@ -115,6 +119,8 @@ jobs:
           context: .
           file: Dockerfile.client
           push: true
+          provenance: false
+          sbom: false
           tags: |
             ${{ env.IMAGE_NS }}/oaf-rust-client:${{ env.VERSION }}
             ${{ env.IMAGE_NS }}/oaf-rust-client:latest
