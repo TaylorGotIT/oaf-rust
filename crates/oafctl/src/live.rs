@@ -212,7 +212,7 @@ pub fn run_capture(cfg: Config, db: FeatureDb) -> Result<()> {
     let mut last_push = now_secs();
     let mut streams = oaf_core::stream::StreamCache::new();
     let mut appcache = oaf_core::appcache::AppCache::new();
-    let mut ipmap = oaf_core::ipmap::IpDomainCache::new();
+    let mut ipmap = oaf_core::ipmap::IpDomainCache::new().with_ttl(cfg.global.dns_ttl_secs);
     let mut dns = oaf_core::dns::DnsCorrelator::new();
     let mut frags = FragmentCache::new();
     let report_interval = cfg.global.report_interval_secs.max(10);

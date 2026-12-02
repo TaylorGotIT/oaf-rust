@@ -92,7 +92,20 @@ pub fn app_matches(app: &App, ctx: &MatchContext<'_>) -> bool {
 impl FeatureDb {
     /// Return the first app whose signature matches the flow, if any.
     pub fn match_app(&self, ctx: &MatchContext<'_>) -> Option<&App> {
-        self.apps.iter().find(|a| app_matches(a, ctx))
+        if let Some(a) = self.apps.iter().find(|a| app_matches(a, ctx)) {
+            return Some(a);
+        }
+        // QUIC carries the very same applications as TCP/443, but signatures are
+        // usually written for TCP. Retry them when a UDP/443 flow matched nothing
+        // of its own, so HTTP/3 traffic is not stuck as "QUIC".
+        if ctx.protocol == Protocol::Udp && ctx.dest_port == Some(443) {
+            let as_tcp = MatchContext {
+                protocol: Protocol::Tcp,
+                ..ctx.clone()
+            };
+            return self.apps.iter().find(|a| app_matches(a, &as_tcp));
+        }
+        None
     }
 }
 
@@ -128,6 +141,28 @@ mod tests {
             ..ctx.clone()
         };
         assert!(!feature_matches(&f, &wrong_host));
+    }
+
+    #[test]
+    fn quic_falls_back_to_tcp_signatures() {
+        let db = FeatureDb::parse("version 1\napp 1001 1 Chat tcp:443:x.com:*:*\n").unwrap();
+
+        // HTTP/3 to the same domain must still resolve to the TCP signature.
+        let quic = MatchContext {
+            protocol: Protocol::Udp,
+            dest_port: Some(443),
+            payload: b"",
+            host: Some("www.x.com"),
+            uri: None,
+        };
+        assert_eq!(db.match_app(&quic).map(|a| a.name.as_str()), Some("Chat"));
+
+        // Any other UDP port must not borrow the TCP signature.
+        let other = MatchContext {
+            dest_port: Some(444),
+            ..quic.clone()
+        };
+        assert!(db.match_app(&other).is_none());
     }
 
     #[test]

@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-/// How long an observation stays valid.
+/// How long an observation stays valid by default.
 const TTL_SECS: u64 = 600;
 
 struct Entry {
@@ -21,11 +21,24 @@ struct Entry {
 #[derive(Default)]
 pub struct IpDomainCache {
     map: BTreeMap<String, Entry>,
+    ttl: u64,
 }
 
 impl IpDomainCache {
     pub fn new() -> Self {
-        IpDomainCache::default()
+        IpDomainCache {
+            map: BTreeMap::new(),
+            ttl: TTL_SECS,
+        }
+    }
+
+    /// Override how long an observation stays valid.
+    ///
+    /// CDN addresses rarely change owner, so a long TTL is safe and greatly
+    /// improves attribution of later connections to already-resolved IPs.
+    pub fn with_ttl(mut self, secs: u64) -> Self {
+        self.ttl = secs.max(1);
+        self
     }
 
     /// Record `domain` observed for `ip`. A second, different domain for the
@@ -58,7 +71,7 @@ impl IpDomainCache {
     /// Look up the domain for `ip` (None when unknown, ambiguous or expired).
     pub fn lookup(&self, ip: &str, now: u64) -> Option<&str> {
         let e = self.map.get(ip)?;
-        if e.ambiguous || now.saturating_sub(e.ts) >= TTL_SECS {
+        if e.ambiguous || now.saturating_sub(e.ts) >= self.ttl {
             return None;
         }
         Some(&e.domain)
@@ -71,7 +84,8 @@ impl IpDomainCache {
 
     /// Forget observations older than the TTL.
     pub fn expire(&mut self, now: u64) {
-        self.map.retain(|_, e| now.saturating_sub(e.ts) < TTL_SECS);
+        let ttl = self.ttl;
+        self.map.retain(|_, e| now.saturating_sub(e.ts) < ttl);
     }
 
     pub fn len(&self) -> usize {
