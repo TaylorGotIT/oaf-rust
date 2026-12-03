@@ -523,8 +523,19 @@ impl StatsIndex {
             .filter(|(_, ips)| ips.len() > 2)
             .map(|(m, _)| m.clone())
             .collect();
-        let shared = self.shared_macs.clone();
-        self.client_macs.retain(|_, m| !shared.contains(m));
+        // Rebuild IP -> MAC from the observation set: this also recovers
+        // addresses whose mapping was skipped while a stale "shared" flag was
+        // still set.
+        let mut rebuilt = BTreeMap::new();
+        for (mac, ips) in &self.mac_ips {
+            if self.shared_macs.contains(mac) {
+                continue;
+            }
+            for ip in ips {
+                rebuilt.insert(ip.clone(), mac.clone());
+            }
+        }
+        self.client_macs = rebuilt;
     }
 
     /// Drop buckets that lie entirely before `oldest` (records rotated away).
