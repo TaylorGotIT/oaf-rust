@@ -469,6 +469,7 @@ pub fn run(cfg: &Config, db: &FeatureDb, queue: u16) -> Result<()> {
         }
         if now >= last_index_save + INDEX_SAVE_SECS {
             index.prune(store.oldest_timestamp(), index_interval);
+            index.refresh_shared_macs();
             index.saved_at = now;
             if let Err(e) = index.save(&index_path) {
                 eprintln!("oafd: index save failed: {e}");

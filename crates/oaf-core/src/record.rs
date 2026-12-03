@@ -492,6 +492,22 @@ impl StatsIndex {
         Some(rows)
     }
 
+    /// Recompute the shared-MAC set from what has actually been observed.
+    ///
+    /// A MAC is only "shared" (a router) when it appears for more than two
+    /// client addresses; this also recovers entries left behind by older
+    /// builds that used a stricter rule.
+    pub fn refresh_shared_macs(&mut self) {
+        self.shared_macs = self
+            .mac_ips
+            .iter()
+            .filter(|(_, ips)| ips.len() > 2)
+            .map(|(m, _)| m.clone())
+            .collect();
+        let shared = self.shared_macs.clone();
+        self.client_macs.retain(|_, m| !shared.contains(m));
+    }
+
     /// Drop buckets that lie entirely before `oldest` (records rotated away).
     pub fn prune(&mut self, oldest: u64, interval: u64) {
         if oldest == 0 || interval == 0 {
@@ -508,6 +524,7 @@ impl StatsIndex {
             .flat_map(|m| m.keys().cloned())
             .collect();
         self.client_macs.retain(|ip, _| live.contains(ip));
+        self.refresh_shared_macs();
     }
 
     pub fn is_empty(&self) -> bool {

@@ -404,6 +404,7 @@ pub fn run_capture(cfg: Config, db: FeatureDb) -> Result<()> {
         // Persist the traffic index every few minutes instead of every flush.
         if now >= last_index_save + INDEX_SAVE_SECS {
             index.prune(store.oldest_timestamp(), index_interval);
+            index.refresh_shared_macs();
             index.saved_at = now;
             if let Err(e) = index.save(&index_path) {
                 eprintln!("oafd: index save failed: {e}");
