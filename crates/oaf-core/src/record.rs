@@ -442,6 +442,8 @@ impl StatsIndex {
         let app_f = app.map(|a| a.to_ascii_lowercase());
         let client_f = client.map(|c| c.to_ascii_lowercase());
         let mut per: BTreeMap<(String, String), (u32, usize, u64, usize)> = BTreeMap::new();
+        // Aggregate key -> (representative address, mac)
+        let mut reps: BTreeMap<String, (String, String)> = BTreeMap::new();
         for (b, by_client) in &self.clients {
             if *b < since || (until > 0 && *b > until) {
                 continue;
@@ -461,9 +463,22 @@ impl StatsIndex {
                             continue;
                         }
                     }
-                    let e =
-                        per.entry((ip.clone(), app_name.clone()))
-                            .or_insert((v[0] as u32, 0, 0, 0));
+                    // One host may hold both an IPv4 and an IPv6 address: key the
+                    // aggregate on the MAC when known so they count as one client.
+                    let key = if mac.is_empty() {
+                        format!("ip:{ip}")
+                    } else {
+                        format!("mac:{mac}")
+                    };
+                    let rep = reps
+                        .entry(key.clone())
+                        .or_insert_with(|| (ip.clone(), mac.to_string()));
+                    if rep.0.contains(':') && !ip.contains(':') {
+                        rep.0 = ip.clone(); // prefer the IPv4 form for display
+                    }
+                    let e = per
+                        .entry((key, app_name.clone()))
+                        .or_insert((v[0] as u32, 0, 0, 0));
                     e.1 += v[1] as usize;
                     e.2 += v[2];
                     e.3 += v[3] as usize;
@@ -473,17 +488,21 @@ impl StatsIndex {
 
         let mut rows: Vec<ClientAppStat> = per
             .into_iter()
-            .map(
-                |((client, app_name), (appid, flows, bytes, blocked))| ClientAppStat {
-                    mac: self.client_macs.get(&client).cloned().unwrap_or_default(),
+            .map(|((key, app_name), (appid, flows, bytes, blocked))| {
+                let (client, mac) = reps
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_else(|| (key, String::new()));
+                ClientAppStat {
+                    mac,
                     client,
                     appid,
                     app_name,
                     flows,
                     bytes,
                     blocked_flows: blocked,
-                },
-            )
+                }
+            })
             .collect();
         rows.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.client.cmp(&b.client)));
         if limit > 0 {
