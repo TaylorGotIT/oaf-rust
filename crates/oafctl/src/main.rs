@@ -361,6 +361,10 @@ enum RecordSub {
         /// Keep only the top N rows by traffic (0 = all).
         #[arg(long, default_value_t = 20)]
         top: usize,
+        /// Only rows whose MAC vendor / device class matches this text
+        /// (e.g. 手机, 电脑, Apple, 虚拟机).
+        #[arg(long)]
+        device: Option<String>,
     },
     /// Delete all records.
     Clear,
@@ -1064,6 +1068,7 @@ fn cmd_record(cli: &Cli, cmd: &RecordSub) -> anyhow::Result<()> {
             app,
             client,
             top,
+            device,
         } => {
             let (s, u) = record_window(*since, *until, *days, *hours);
             let interval = store.index_interval();
@@ -1124,6 +1129,15 @@ fn cmd_record(cli: &Cli, cmd: &RecordSub) -> anyhow::Result<()> {
                 };
                 let rows: Vec<_> = rows
                     .iter()
+                    .filter(|r| match device.as_deref() {
+                        None => true,
+                        Some(q) => {
+                            let q = q.to_ascii_lowercase();
+                            oaf_core::oui::describe(&r.mac)
+                                .to_ascii_lowercase()
+                                .contains(&q)
+                        }
+                    })
                     .filter(|r| match client.as_deref() {
                         None => true,
                         Some(q) => {
@@ -1137,15 +1151,16 @@ fn cmd_record(cli: &Cli, cmd: &RecordSub) -> anyhow::Result<()> {
                     })
                     .collect();
                 println!(
-                    "{:<34} {:<20} {:<26} {:>8} {:>11}",
-                    "client", "mac", "app", "flows", "traffic"
+                    "{:<32} {:<20} {:<22} {:<24} {:>8} {:>11}",
+                    "client", "mac", "device", "app", "flows", "traffic"
                 );
-                println!("{}", "-".repeat(102));
+                println!("{}", "-".repeat(124));
                 for r in &rows {
                     println!(
-                        "{:<34} {:<20} {:<26} {:>8} {:>11}",
+                        "{:<32} {:<20} {:<22} {:<24} {:>8} {:>11}",
                         label(r),
                         if r.mac.is_empty() { "-" } else { &r.mac },
+                        crate::trunc(&oaf_core::oui::describe(&r.mac), 22),
                         r.app_name,
                         r.flows,
                         human_bytes(r.bytes)
@@ -1168,6 +1183,16 @@ fn cmd_record(cli: &Cli, cmd: &RecordSub) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Truncate to `n` characters (multi-byte safe) with an ellipsis.
+fn trunc(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(n.saturating_sub(1)).collect();
+    out.push('…');
+    out
 }
 
 fn human_bytes(n: u64) -> String {

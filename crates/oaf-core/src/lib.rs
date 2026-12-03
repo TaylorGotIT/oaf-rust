@@ -19,6 +19,7 @@ pub mod hash;
 pub mod ipmap;
 pub mod matcher;
 pub mod model;
+pub mod oui;
 pub mod packet;
 pub mod pcap;
 #[cfg(feature = "pcapng")]
